@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/orvex-primitives",
+    "crates/orvex-crypto",
+    "crates/orvex-transaction",
+    "crates/orvex-block",
+    "crates/orvex-consensus",
+    "crates/orvex-genesis",
+    "crates/orvex-node",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

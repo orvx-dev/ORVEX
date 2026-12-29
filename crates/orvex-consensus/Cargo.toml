@@ -1,0 +1,14 @@
+[package]
+name = "orvex-consensus"
+version.workspace = true
+edition.workspace = true
+
+license.workspace = true
+[dependencies]
+num-bigint = "0.5.1"
+num-traits = "0.2.19"
+orvex-block = { version = "0.1.0", path = "../orvex-block" }
+orvex-primitives = { version = "0.1.0", path = "../orvex-primitives" }
+
+[dev-dependencies]
+orvex-transaction = { version = "0.1.0", path = "../orvex-transaction" }

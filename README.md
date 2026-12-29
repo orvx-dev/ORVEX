@@ -1,0 +1,257 @@
+<p align="center"><img src="docs/logo.png" alt="ORVEX Logo" width="220"></p>
+
+# ORVEX (ORVX)
+
+ORVEX is a peer-to-peer electronic cash network implemented from scratch in
+Rust. It uses a Bitcoin-style UTXO ledger, a transparent proof-of-work
+consensus ruleset, signed transactions, an in-memory mempool, persisted block
+storage, and a live TCP peer-to-peer protocol with multi-node synchronization
+and fork choice by cumulative proof-of-work.
+
+The workspace contains the full protocol stack, from cryptographic primitives
+through consensus, block/transaction validation, node runtime, P2P networking,
+and the `orvex-node` command-line wallet/miner/node binary.
+
+## Monetary and consensus parameters
+
+| Parameter | Value |
+| --- | --- |
+| Ticker / base unit | ORVX |
+| Smallest unit | satoshi (1 ORVX = 100,000,000 satoshis) |
+| Maximum supply | 21,000,000 ORVX (2,100,000,000,000,000 satoshis) |
+| Initial block subsidy | 50 ORVX (5,000,000,000 satoshis) |
+| Halving interval | 210,000 blocks |
+| Genesis subsidy | 0 ORVX |
+| Target block spacing | 10 minutes (600 seconds) |
+| Difficulty retarget interval | 2,016 blocks |
+| Retarget bounds | 1/4x to 4x of the previous target, clamped to the network PoW limit |
+| Proof-of-work | Double SHA-256 of the 80-byte block header, compared against the compact target |
+| Coinbase maturity | 100 blocks |
+| Maximum serialized block size | 4,000,000 bytes |
+| Signatures | secp256k1 ECDSA with 33-byte compressed public keys and 64-byte compact signatures |
+| Hash / address script | 32-byte hashes; 33-byte compressed public keys are used as locking scripts by the CLI |
+
+### Network parameters
+
+| Network | Default P2P port | PoW limit bits | Genesis block hash |
+| --- | --- | --- | --- |
+| Mainnet | 9333 | `0x1e00ffff` | `bf976bb86aabdf86a4261068bc3c66f080efb9c757fc9b8403329559e0000000` |
+| Testnet | 19333 | `0x1f00ffff` | `855e73aa139595d7e151abbb615c67d43373d852af4552ed32e3791e624e0000` |
+| Regtest | 19444 | `0x207fffff` | `08c2afede58c86b470290fce7279d3482830d4cc981a3892c0dc282a5471e10f` |
+
+All networks share the genesis timestamp `1,798,416,000`, the `ORVX` P2P
+message magic, and the same consensus subsidy schedule. Mainnet, Testnet, and
+Regtest use their own genesis blocks, PoW limits, and default ports.
+
+### Fork choice and reorganization
+
+Every validated header is stored in a header tree with its cumulative
+proof-of-work, computed from compact `difficulty_bits` as
+`2^256 / (target + 1)`. The active chain is the branch with the greatest
+cumulative work.
+
+When a valid competing branch overtakes the active tip:
+
+1. The winning branch becomes the active chain.
+2. Canonical block files (`<height>.blk`) are updated from the fork point and
+   stale canonical files above the new tip are removed.
+3. The UTXO set is rebuilt from the fork point along the winning branch.
+4. The mempool is rebuilt against the new UTXO state; non-coinbase transactions
+   from disconnected blocks are returned to the mempool when they are still
+   valid.
+
+Blocks are also retained in a content-addressed `objects/` directory inside the
+node data directory, so side-chain blocks remain available during reorgs.
+
+## Crate architecture
+
+| Crate | Responsibility |
+| --- | --- |
+| `orvex-primitives` | Base types (`Amount`, `Height`, `Hash256`, `NetworkId`), monetary constants, supply cap, and halving schedule |
+| `orvex-crypto` | secp256k1 key derivation, deterministic ECDSA signing, and signature verification |
+| `orvex-transaction` | Transaction model, strict serialization/deserialization, transaction IDs, and basic validation |
+| `orvex-block` | Block and 80-byte header model, Merkle root calculation, serialization, and block validation |
+| `orvex-consensus` | Compact target decoding/encoding, difficulty retargeting, proof-of-work checks, and header/block consensus validation |
+| `orvex-genesis` | Mainnet/Testnet/Regtest chain parameters and genesis block construction |
+| `orvex-node` | UTXO set, wallet transaction construction, mempool, block templates, mining, block storage/recovery, snapshots, P2P handshake/peer management, sync message handling, fork choice/reorg, polling P2P loop, and the `orvex-node` CLI |
+
+Key modules in `orvex-node`:
+
+- `runtime.rs` — `NodeRuntime`, block connection, reorgs, mempool handling, and sync message dispatch.
+- `lib.rs` — `HeaderIndex` header tree, cumulative work, and fork-choice logic.
+- `block_store.rs` — canonical height files and content-addressed block objects.
+- `utxo.rs` — UTXO state transitions, balances, and signed transaction building.
+- `mempool.rs` — transaction validation, fee-rate selection, and revalidation.
+- `p2p_loop.rs` — listening/dialing TCP nodes, handshakes, message polling, relay, and optional continuous mining.
+- `network.rs`, `peer.rs`, `peer_manager.rs`, `sync.rs` — P2P framing, handshake, peer lifecycle, and sync payload codecs.
+- `main.rs` — `orvex-node` command-line interface.
+
+## Build and test
+
+Requires a current Rust toolchain (the workspace uses Rust 2024 edition).
+
+```bash
+cargo build --release -p orvex-node
+cargo test --workspace
+cargo clippy --workspace --all-targets
+```
+
+On Windows the release binary is written to
+`target\release\orvex-node.exe`; on Unix-like systems it is
+`target/release/orvex-node`.
+
+Verify the binary:
+
+```bash
+./target/release/orvex-node --help
+./target/release/orvex-node status --network regtest --data ./dev-data
+```
+
+## CLI usage
+
+```text
+orvex-node keygen
+orvex-node status [--network mainnet|testnet|regtest] [--data <path>]
+orvex-node mine --pubkey <66-hex> [--blocks <n>] [--network mainnet|testnet|regtest] [--data <path>]
+orvex-node balance --pubkey <66-hex> [--network mainnet|testnet|regtest] [--data <path>]
+orvex-node send (--privkey <64-hex> | --privkey-file <path>) --to <66-hex> --amount <satoshis> [--fee <satoshis>] [--network mainnet|testnet|regtest] [--data <path>]
+orvex-node run [--listen <addr>] [--connect <addr>]... [--mine-to <66-hex>] [--network mainnet|testnet|regtest] [--data <path>]
+```
+
+Defaults:
+
+- `--network regtest`
+- `--data ./orvex-data`
+- `--blocks 1`
+- `--fee 0`
+- `--listen 0.0.0.0:<network default port>`
+- `--connect` may be supplied more than once.
+
+Amounts accepted by `--amount` and `--fee` are integer satoshis. Public keys
+are 33-byte compressed keys encoded as 66 hexadecimal characters; private keys
+are 32 bytes encoded as 64 hexadecimal characters.
+
+### Generate a key pair
+
+```bash
+orvex-node keygen
+```
+
+Example output:
+
+```text
+private_key: <64-hex>
+public_key: <66-hex>
+WARNING: Keep the private key secret. Anyone with it can spend all funds sent to this key. Store it securely and never share it.
+```
+
+Keep `private_key` secret. Fund the corresponding `public_key` by mining to
+it or receiving a payment.
+
+### Check node status
+
+```bash
+orvex-node status --network regtest --data ./dev-data
+```
+
+Prints the network, active height, active tip hash, and UTXO count.
+
+### Mine blocks
+
+Mine 101 blocks to a public key on Regtest so the first coinbase reward becomes
+spendable after the 100-block coinbase maturity window:
+
+```bash
+orvex-node mine \
+  --pubkey <66-hex> \
+  --blocks 101 \
+  --network regtest \
+  --data ./dev-data
+```
+
+Each mined block prints its height, hash, and subsidy. Any pending
+transactions saved in the data directory are included in mined blocks.
+
+### Check a wallet balance
+
+```bash
+orvex-node balance \
+  --pubkey <66-hex> \
+  --network regtest \
+  --data ./dev-data
+```
+
+Prints `total`, `spendable`, and `immature` balances in ORVX format.
+
+### Send a signed transaction
+
+```bash
+orvex-node send \
+  --privkey <64-hex> \
+  --to <recipient-66-hex> \
+  --amount 12345678 \
+  --fee 0 \
+  --network regtest \
+  --data ./dev-data
+```
+
+Instead of passing the key on the command line, provide it in a file with
+`--privkey-file <path>` or set the `ORVEX_PRIVKEY` environment variable to a
+64-hex private key. The transaction is built from mature spendable UTXOs owned
+by the key, signed, validated against the mempool/UTXO set, persisted in the
+data directory's pending transaction store, and printed with its transaction ID
+and fee. Mine another block to confirm it; change (if any) returns to the sender.
+
+### Run a live P2P node
+
+Start a listening node on Regtest and mine continuously to a public key:
+
+```bash
+orvex-node run \
+  --listen 127.0.0.1:19444 \
+  --network regtest \
+  --data ./node1-data \
+  --mine-to <66-hex>
+```
+
+Start a second node that connects to the first and syncs blocks/transactions:
+
+```bash
+orvex-node run \
+  --listen 127.0.0.1:19445 \
+  --connect 127.0.0.1:19444 \
+  --network regtest \
+  --data ./node2-data
+```
+
+Multiple peers can be supplied:
+
+```bash
+orvex-node run \
+  --listen 0.0.0.0:19444 \
+  --connect 127.0.0.1:19445 \
+  --connect 127.0.0.1:19446 \
+  --network regtest \
+  --data ./node-data
+```
+
+`run` performs the version/verack handshake, exchanges headers and blocks,
+relays accepted blocks and transactions to other peers, responds to pings, and
+keeps the node alive until the process is terminated. If `--mine-to` is
+provided, the node mines continuously at its configured interval and broadcasts
+each new block.
+
+## Storage layout
+
+A node data directory contains:
+
+- `<20-digit-height>.blk` — serialized canonical blocks for the active chain.
+- `objects/<block-hash>.blk` — content-addressed copies of all processed blocks, including side-chain blocks.
+- `mempool.dat` — pending transactions persisted by CLI `send`/`mine` operations.
+
+On startup the node recovers and validates the canonical chain from disk,
+rebuilds the UTXO set, and initializes the header index.
+
+## License
+
+MIT License, 2026. See [LICENSE](LICENSE).

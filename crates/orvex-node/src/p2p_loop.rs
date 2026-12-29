@@ -1,0 +1,838 @@
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use orvex_genesis::ChainParams;
+use orvex_primitives::NetworkId;
+
+use crate::network::{NetworkMessage, ORVEX_PROTOCOL_VERSION, PeerVersion};
+use crate::peer_manager::{PeerManager, PeerManagerError, PeerServer};
+use crate::recovery::RecoveryError;
+use crate::runtime::NodeRuntime;
+use crate::sync::{GetHeadersPayload, SyncError, block_message, getheaders_message};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PEERS: usize = 64;
+const DEFAULT_MINE_INTERVAL: Duration = Duration::from_secs(1);
+const MESSAGES_PER_PEER_PER_POLL: usize = 512;
+const LOOP_IDLE_SLEEP: Duration = Duration::from_millis(2);
+const MAX_ACCEPTS_PER_POLL: usize = 16;
+const MAX_IN_FLIGHT_OUTBOUND_CONNECTS: usize = 8;
+const INITIAL_OUTBOUND_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_OUTBOUND_RETRY_BACKOFF: Duration = Duration::from_secs(60);
+const INVALID_MESSAGE_SCORE: u32 = 100;
+const PEER_DISCONNECT_SCORE: u32 = 100;
+const PEER_BAN_SCORE: u32 = 300;
+const PEER_BAN_DURATION: Duration = Duration::from_secs(10 * 60);
+const PEER_SCORE_DECAY_AFTER: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Debug, Clone, Copy)]
+struct PeerReputation {
+    score: u32,
+    banned_until: Option<Instant>,
+    last_violation: Instant,
+}
+
+static NEXT_NONCE: AtomicU64 = AtomicU64::new(1);
+
+type OutboundConnectResult = Result<(SocketAddr, TcpStream), SocketAddr>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutboundState {
+    Idle,
+    Connecting,
+    Handshaking,
+}
+
+#[derive(Debug)]
+struct OutboundTarget {
+    address: SocketAddr,
+    next_attempt_at: Instant,
+    backoff: Duration,
+    attempts: u32,
+    state: OutboundState,
+}
+
+#[derive(Debug, Clone)]
+pub struct P2pConfig {
+    pub listen: SocketAddr,
+    pub connect: Vec<SocketAddr>,
+    pub mine_to: Option<Vec<u8>>,
+    pub network: NetworkId,
+    pub data_directory: PathBuf,
+    pub mine_interval: Duration,
+}
+
+impl P2pConfig {
+    pub fn new(network: NetworkId, data_directory: impl Into<PathBuf>) -> Self {
+        let params = ChainParams::for_network(network);
+
+        Self {
+            listen: SocketAddr::from(([0, 0, 0, 0], params.default_port)),
+            connect: Vec::new(),
+            mine_to: None,
+            network,
+            data_directory: data_directory.into(),
+            mine_interval: DEFAULT_MINE_INTERVAL,
+        }
+    }
+
+    pub fn with_listen(mut self, listen: SocketAddr) -> Self {
+        self.listen = listen;
+        self
+    }
+
+    pub fn with_connect(mut self, connect: Vec<SocketAddr>) -> Self {
+        self.connect = connect;
+        self
+    }
+
+    pub fn with_mine_to(mut self, mine_to: Option<Vec<u8>>) -> Self {
+        self.mine_to = mine_to;
+        self
+    }
+}
+
+#[derive(Debug)]
+pub enum P2pError {
+    PeerManager(PeerManagerError),
+    Recovery(RecoveryError),
+    Sync(SyncError),
+    InvalidMineScript,
+    TimestampOutOfRange,
+}
+
+impl std::fmt::Display for P2pError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PeerManager(error) => write!(f, "peer manager error: {error}"),
+            Self::Recovery(error) => write!(f, "runtime error: {error:?}"),
+            Self::Sync(error) => write!(f, "sync error: {error}"),
+            Self::InvalidMineScript => {
+                write!(f, "mining reward script must be a 33-byte public key")
+            }
+            Self::TimestampOutOfRange => write!(f, "block timestamp exceeds the u32 range"),
+        }
+    }
+}
+
+impl std::error::Error for P2pError {}
+
+impl From<PeerManagerError> for P2pError {
+    fn from(error: PeerManagerError) -> Self {
+        Self::PeerManager(error)
+    }
+}
+
+impl From<RecoveryError> for P2pError {
+    fn from(error: RecoveryError) -> Self {
+        Self::Recovery(error)
+    }
+}
+
+impl From<SyncError> for P2pError {
+    fn from(error: SyncError) -> Self {
+        Self::Sync(error)
+    }
+}
+
+pub struct P2pNode {
+    runtime: NodeRuntime,
+    server: PeerServer,
+    manager: PeerManager,
+    outbound_targets: Vec<OutboundTarget>,
+    outbound_sender: Sender<OutboundConnectResult>,
+    outbound_receiver: Receiver<OutboundConnectResult>,
+    in_flight_outbound: usize,
+    mine_to: Option<Vec<u8>>,
+    mine_interval: Duration,
+    next_mine_at: Instant,
+    local_nonce: u64,
+    peer_reputation: HashMap<IpAddr, PeerReputation>,
+}
+
+impl P2pNode {
+    pub fn bind(config: &P2pConfig, current_time: u64) -> Result<Self, P2pError> {
+        let runtime = NodeRuntime::start_network(
+            &config.data_directory,
+            config.network,
+            current_time,
+        )?;
+
+        Self::from_runtime(config, runtime)
+    }
+
+    pub fn from_runtime(config: &P2pConfig, runtime: NodeRuntime) -> Result<Self, P2pError> {
+        if let Some(mine_to) = &config.mine_to
+            && mine_to.len() != 33
+        {
+            return Err(P2pError::InvalidMineScript);
+        }
+
+        let server = PeerServer::bind(config.listen)?;
+        let manager = PeerManager::new(MAX_PEERS);
+        let mine_interval = if config.mine_interval.is_zero() {
+            DEFAULT_MINE_INTERVAL
+        } else {
+            config.mine_interval
+        };
+        let (outbound_sender, outbound_receiver) = mpsc::channel();
+        let now = Instant::now();
+        let outbound_targets = config
+            .connect
+            .iter()
+            .copied()
+            .map(|address| OutboundTarget {
+                address,
+                next_attempt_at: now,
+                backoff: INITIAL_OUTBOUND_RETRY_BACKOFF,
+                attempts: 0,
+                state: OutboundState::Idle,
+            })
+            .collect();
+
+        Ok(Self {
+            runtime,
+            server,
+            manager,
+            outbound_targets,
+            outbound_sender,
+            outbound_receiver,
+            in_flight_outbound: 0,
+            mine_to: config.mine_to.clone(),
+            mine_interval,
+            next_mine_at: Instant::now(),
+            local_nonce: generate_nonce(),
+            peer_reputation: HashMap::new(),
+        })
+    }
+
+    pub fn local_address(&self) -> Result<SocketAddr, P2pError> {
+        self.server.local_address().map_err(P2pError::from)
+    }
+
+    pub fn runtime(&self) -> &NodeRuntime {
+        &self.runtime
+    }
+
+    pub fn runtime_mut(&mut self) -> &mut NodeRuntime {
+        &mut self.runtime
+    }
+
+    pub fn peer_count(&self) -> usize {
+        self.manager.peer_count()
+    }
+
+    pub fn pending_handshake_count(&self) -> usize {
+        self.manager.pending_count()
+    }
+
+    pub fn poll_once(&mut self, current_time: u64) -> Result<(), P2pError> {
+        self.prune_peer_reputation(Instant::now());
+        self.dial_pending_peers();
+        self.accept_incoming_peers();
+        self.poll_handshakes();
+        self.process_peer_messages(current_time);
+        self.flush_peer_writes();
+
+        if let Err(error) = self.maybe_mine(current_time) {
+            eprintln!("mining error: {error}");
+            self.next_mine_at = Instant::now() + self.mine_interval;
+        }
+
+        self.flush_peer_writes();
+        Ok(())
+    }
+
+    pub fn run_until(&mut self, shutdown: &AtomicBool) -> Result<(), P2pError> {
+        while !shutdown.load(Ordering::Relaxed) {
+            let now = unix_time();
+            self.poll_once(now)?;
+            thread::sleep(LOOP_IDLE_SLEEP);
+        }
+
+        self.manager.disconnect_all();
+        Ok(())
+    }
+
+    fn prune_peer_reputation(&mut self, now: Instant) {
+        self.peer_reputation.retain(|_, reputation| {
+            if let Some(until) = reputation.banned_until {
+                return until > now;
+            }
+
+            now.saturating_duration_since(reputation.last_violation) < PEER_SCORE_DECAY_AFTER
+        });
+    }
+
+    fn peer_ban_until(&self, ip: IpAddr) -> Option<Instant> {
+        self.peer_reputation
+            .get(&ip)
+            .and_then(|reputation| reputation.banned_until)
+    }
+
+    fn is_banned(&self, ip: IpAddr, now: Instant) -> bool {
+        self.peer_ban_until(ip).is_some_and(|until| until > now)
+    }
+
+    /// Records an invalid message from `ip` and returns true when the peer
+    /// should be disconnected. Repeated violations also ban the address.
+    fn record_invalid_message(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let reputation = self
+            .peer_reputation
+            .entry(ip)
+            .or_insert(PeerReputation {
+                score: 0,
+                banned_until: None,
+                last_violation: now,
+            });
+
+        reputation.score = reputation.score.saturating_add(INVALID_MESSAGE_SCORE);
+        reputation.last_violation = now;
+
+        if reputation.score >= PEER_BAN_SCORE {
+            reputation.banned_until = now.checked_add(PEER_BAN_DURATION);
+        }
+
+        reputation.score >= PEER_DISCONNECT_SCORE
+    }
+
+    fn local_version(&self) -> PeerVersion {
+        PeerVersion {
+            protocol_version: ORVEX_PROTOCOL_VERSION,
+            services: 1,
+            timestamp: unix_time() as i64,
+            nonce: self.local_nonce,
+            start_height: self.runtime.height(),
+            user_agent: "/ORVEX:0.1.0/".to_owned(),
+        }
+    }
+
+    fn initial_getheaders_message(&self) -> Result<NetworkMessage, P2pError> {
+        let tip = self
+            .runtime
+            .headers()
+            .header_at(self.runtime.height())
+            .ok_or(SyncError::Runtime)?;
+
+        let payload = GetHeadersPayload {
+            protocol_version: ORVEX_PROTOCOL_VERSION,
+            locator_hashes: vec![*tip.hash().as_bytes()],
+            stop_hash: [0u8; 32],
+        };
+
+        Ok(getheaders_message(&payload)?)
+    }
+
+    fn send_initial_getheaders(&mut self, peer_index: usize) {
+        if let Ok(message) = self.initial_getheaders_message() {
+            let _ = self.manager.send_to(peer_index, &message);
+        }
+    }
+
+    fn schedule_outbound_retry(&mut self, address: SocketAddr, now: Instant) {
+        if let Some(target) = self
+            .outbound_targets
+            .iter_mut()
+            .find(|target| target.address == address)
+        {
+            target.state = OutboundState::Idle;
+            target.attempts = target.attempts.saturating_add(1);
+            let delay = target.backoff;
+            target.next_attempt_at = now.checked_add(delay).unwrap_or(now);
+            target.backoff = delay
+                .checked_mul(2)
+                .unwrap_or(MAX_OUTBOUND_RETRY_BACKOFF)
+                .min(MAX_OUTBOUND_RETRY_BACKOFF);
+        } else {
+            let next_backoff = INITIAL_OUTBOUND_RETRY_BACKOFF
+                .checked_mul(2)
+                .unwrap_or(MAX_OUTBOUND_RETRY_BACKOFF)
+                .min(MAX_OUTBOUND_RETRY_BACKOFF);
+
+            self.outbound_targets.push(OutboundTarget {
+                address,
+                next_attempt_at: now
+                    .checked_add(INITIAL_OUTBOUND_RETRY_BACKOFF)
+                    .unwrap_or(now),
+                backoff: next_backoff,
+                attempts: 1,
+                state: OutboundState::Idle,
+            });
+        }
+    }
+
+    fn dial_pending_peers(&mut self) {
+        while let Ok(result) = self.outbound_receiver.try_recv() {
+            self.in_flight_outbound = self.in_flight_outbound.saturating_sub(1);
+
+            match result {
+                Ok((address, stream)) => {
+                    if self.is_banned(address.ip(), Instant::now()) {
+                        drop(stream);
+                        self.schedule_outbound_retry(address, Instant::now());
+                        continue;
+                    }
+
+                    if let Some(target) = self
+                        .outbound_targets
+                        .iter_mut()
+                        .find(|target| target.address == address)
+                    {
+                        target.state = OutboundState::Handshaking;
+                    }
+
+                    let version = self.local_version();
+
+                    if self
+                        .manager
+                        .add_outbound_stream(stream, version, Instant::now(), address)
+                        .is_err()
+                    {
+                        self.schedule_outbound_retry(address, Instant::now());
+                    }
+                }
+                Err(address) => self.schedule_outbound_retry(address, Instant::now()),
+            }
+        }
+
+        let now = Instant::now();
+        let banned_ips: HashMap<IpAddr, Instant> = self
+            .peer_reputation
+            .iter()
+            .filter_map(|(ip, reputation)| {
+                reputation
+                    .banned_until
+                    .filter(|until| *until > now)
+                    .map(|until| (*ip, until))
+            })
+            .collect();
+        let mut available_pending = self.manager.pending_capacity();
+        let mut available_in_flight = MAX_IN_FLIGHT_OUTBOUND_CONNECTS
+            .saturating_sub(self.in_flight_outbound);
+        let mut addresses_to_connect = Vec::new();
+
+        for target in &mut self.outbound_targets {
+            if let Some(until) = banned_ips.get(&target.address.ip()) {
+                target.next_attempt_at = *until;
+                continue;
+            }
+
+            if target.state != OutboundState::Idle || target.next_attempt_at > now {
+                continue;
+            }
+
+            if available_pending == 0 || available_in_flight == 0 {
+                break;
+            }
+
+            target.state = OutboundState::Connecting;
+            available_pending -= 1;
+            available_in_flight -= 1;
+            addresses_to_connect.push(target.address);
+        }
+
+        for address in addresses_to_connect {
+            self.in_flight_outbound += 1;
+            let sender = self.outbound_sender.clone();
+
+            thread::spawn(move || {
+                let result = TcpStream::connect_timeout(&address, HANDSHAKE_TIMEOUT)
+                    .map(|stream| (address, stream))
+                    .map_err(|_| address);
+                let _ = sender.send(result);
+            });
+        }
+    }
+
+    fn accept_incoming_peers(&mut self) {
+        let capacity = self
+            .manager
+            .pending_capacity()
+            .min(MAX_ACCEPTS_PER_POLL);
+
+        if capacity == 0 {
+            return;
+        }
+
+        let accepted = match self.server.accept_ready_with_addresses(capacity) {
+            Ok(accepted) => accepted,
+            Err(_) => return,
+        };
+        let version = self.local_version();
+        let now = Instant::now();
+
+        for (stream, address) in accepted {
+            if self.is_banned(address.ip(), now) {
+                continue;
+            }
+
+            let _ = self
+                .manager
+                .add_inbound_stream(stream, version.clone(), now);
+        }
+    }
+
+    fn poll_handshakes(&mut self) {
+        let result = self.manager.poll_pending(Instant::now());
+
+        for peer_index in result.newly_established {
+            self.send_initial_getheaders(peer_index);
+        }
+
+        let now = Instant::now();
+
+        for address in result.established_outbound {
+            self.outbound_targets
+                .retain(|target| target.address != address);
+        }
+
+        for address in result.failed_outbound {
+            self.schedule_outbound_retry(address, now);
+        }
+    }
+
+    fn process_peer_messages(&mut self, current_time: u64) {
+        let peer_count = self.manager.peer_count();
+        let mut failed = Vec::new();
+
+        for peer_index in 0..peer_count {
+            for _ in 0..MESSAGES_PER_PEER_PER_POLL {
+                let message = match self.manager.try_receive_from(peer_index) {
+                    Ok(Some(message)) => message,
+                    Ok(None) => break,
+                    Err(PeerManagerError::InvalidPeerIndex) => break,
+                    Err(_) => {
+                        failed.push(peer_index);
+                        break;
+                    }
+                };
+
+                let outcome = match self
+                    .runtime
+                    .handle_sync_message_with_relay(message, current_time)
+                {
+                    Ok(outcome) => outcome,
+                    Err(_) => {
+                        let now = Instant::now();
+                        let Some(ip) = self
+                            .manager
+                            .peer_address(peer_index)
+                            .ok()
+                            .map(|address| address.ip())
+                        else {
+                            failed.push(peer_index);
+                            break;
+                        };
+
+                        if self.record_invalid_message(ip, now) {
+                            failed.push(peer_index);
+                            break;
+                        }
+
+                        continue;
+                    }
+                };
+
+                let mut send_failed = false;
+
+                for reply in &outcome.replies {
+                    if self.manager.send_to(peer_index, reply).is_err() {
+                        failed.push(peer_index);
+                        send_failed = true;
+                        break;
+                    }
+                }
+
+                if send_failed {
+                    break;
+                }
+
+                for relay in &outcome.relay {
+                    let other_count = self.manager.peer_count();
+
+                    for other_index in 0..other_count {
+                        if other_index == peer_index {
+                            continue;
+                        }
+
+                        if self.manager.send_to(other_index, relay).is_err() {
+                            failed.push(other_index);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.remove_failed_peers(&mut failed);
+    }
+
+    fn flush_peer_writes(&mut self) {
+        let mut failed = self.manager.flush_all();
+        self.remove_failed_peers(&mut failed);
+    }
+
+    fn remove_failed_peers(&mut self, failed: &mut Vec<usize>) {
+        let now = Instant::now();
+
+        if let Ok(addresses) = self.manager.peer_addresses() {
+            for (peer_index, address) in addresses.iter().enumerate() {
+                if self.is_banned(address.ip(), now) {
+                    failed.push(peer_index);
+                }
+            }
+        }
+
+        failed.sort_unstable();
+        failed.dedup();
+
+        for peer_index in failed.drain(..).rev() {
+            let _ = self.manager.remove_peer(peer_index);
+        }
+    }
+
+    fn maybe_mine(&mut self, current_time: u64) -> Result<(), P2pError> {
+        let Some(miner_script) = self.mine_to.clone() else {
+            return Ok(());
+        };
+
+        if Instant::now() < self.next_mine_at {
+            return Ok(());
+        }
+
+        let previous_header = self
+            .runtime
+            .headers()
+            .header_at(self.runtime.height())
+            .ok_or(SyncError::Runtime)?;
+
+        let block_time = current_time.max(u64::from(previous_header.timestamp).saturating_add(1));
+        let timestamp =
+            u32::try_from(block_time).map_err(|_| P2pError::TimestampOutOfRange)?;
+
+        let height = self.runtime.build_mine_and_process_block(
+            timestamp,
+            block_time,
+            miner_script,
+            u64::MAX,
+        )?;
+
+        let block = self
+            .runtime
+            .block_store()
+            .read_block(height)
+            .map_err(|error| P2pError::Recovery(RecoveryError::from(error)))?;
+        let message = block_message(&block)?;
+
+        self.broadcast(&message);
+        self.next_mine_at = Instant::now() + self.mine_interval;
+        Ok(())
+    }
+
+    fn broadcast(&mut self, message: &NetworkMessage) {
+        let mut failed = Vec::new();
+
+        for peer_index in 0..self.manager.peer_count() {
+            if self.manager.send_to(peer_index, message).is_err() {
+                failed.push(peer_index);
+            }
+        }
+
+        self.remove_failed_peers(&mut failed);
+    }
+}
+
+pub fn run_p2p_node(config: P2pConfig) -> Result<(), P2pError> {
+    let shutdown = AtomicBool::new(false);
+    run_p2p_node_with_shutdown(config, &shutdown)
+}
+
+pub fn run_p2p_node_with_shutdown(
+    config: P2pConfig,
+    shutdown: &AtomicBool,
+) -> Result<(), P2pError> {
+    let mut node = P2pNode::bind(&config, unix_time())?;
+    node.run_until(shutdown)
+}
+
+fn unix_time() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn generate_nonce() -> u64 {
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let counter = NEXT_NONCE.fetch_add(1, Ordering::Relaxed);
+    let pid = u64::from(std::process::id());
+    let mut nonce = time
+        .rotate_left(17)
+        .wrapping_add(pid.rotate_left(31))
+        .wrapping_add(counter.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+
+    if nonce == 0 {
+        nonce = 1;
+    }
+
+    nonce
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orvex_genesis::GENESIS_TIMESTAMP;
+    use std::fs;
+    use std::net::TcpListener;
+
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+    fn test_directory(name: &str) -> PathBuf {
+        let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "orvex-p2p-loop-{name}-{}-{id}",
+            std::process::id()
+        ))
+    }
+
+    fn test_node(name: &str, connect: Vec<SocketAddr>) -> (P2pNode, PathBuf) {
+        let directory = test_directory(name);
+        let config = P2pConfig::new(NetworkId::Regtest, &directory)
+            .with_listen("127.0.0.1:0".parse().unwrap())
+            .with_connect(connect);
+        let node = P2pNode::bind(&config, u64::from(GENESIS_TIMESTAMP)).unwrap();
+        (node, directory)
+    }
+
+    #[test]
+    fn invalid_message_scoring_disconnects_then_bans() {
+        let (mut node, directory) = test_node("invalid-score", Vec::new());
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let now = Instant::now();
+
+        assert!(node.record_invalid_message(ip, now));
+        assert!(!node.is_banned(ip, now));
+        assert!(node.record_invalid_message(ip, now + Duration::from_secs(1)));
+        assert!(!node.is_banned(ip, now + Duration::from_secs(1)));
+        assert!(node.record_invalid_message(ip, now + Duration::from_secs(2)));
+        assert!(node.is_banned(ip, now + Duration::from_secs(2)));
+        assert!(!node.is_banned(ip, now + Duration::from_secs(2) + PEER_BAN_DURATION));
+
+        node.prune_peer_reputation(now + Duration::from_secs(2) + PEER_BAN_DURATION + Duration::from_secs(1));
+        assert!(!node.is_banned(ip, now + Duration::from_secs(2) + PEER_BAN_DURATION + Duration::from_secs(1)));
+
+        drop(node);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn stalled_inbound_handshake_does_not_block_poll() {
+        let (mut node, directory) = test_node("stalled-inbound", Vec::new());
+        let address = node.local_address().unwrap();
+        let _stalled = TcpStream::connect(address).unwrap();
+
+        let start = Instant::now();
+        node.poll_once(u64::from(GENESIS_TIMESTAMP)).unwrap();
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert_eq!(node.pending_handshake_count(), 1);
+        assert_eq!(node.peer_count(), 0);
+
+        let start = Instant::now();
+        node.poll_once(u64::from(GENESIS_TIMESTAMP)).unwrap();
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert_eq!(node.pending_handshake_count(), 1);
+
+        drop(node);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn stalled_outbound_handshake_does_not_block_poll() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (mut node, directory) = test_node("stalled-outbound", vec![address]);
+
+        let start = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut entered_handshake = false;
+
+        while Instant::now() < deadline {
+            node.poll_once(u64::from(GENESIS_TIMESTAMP)).unwrap();
+
+            if node.pending_handshake_count() > 0 {
+                entered_handshake = true;
+                break;
+            }
+
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(entered_handshake, "outbound peer did not enter handshake");
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(node.pending_handshake_count(), 1);
+        assert_eq!(node.peer_count(), 0);
+
+        drop(node);
+        drop(listener);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn failed_outbound_connection_backs_off_between_retries() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        // Accept and immediately close the socket so the non-blocking
+        // application handshake fails quickly and deterministically.
+        thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+        });
+        let (mut node, directory) = test_node("outbound-backoff", vec![address]);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+
+        loop {
+            node.poll_once(u64::from(GENESIS_TIMESTAMP)).unwrap();
+
+            if node
+                .outbound_targets
+                .first()
+                .is_some_and(|target| target.attempts >= 1)
+            {
+                break;
+            }
+
+            assert!(
+                Instant::now() < deadline,
+                "outbound failure was not observed"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let target = node.outbound_targets.first().unwrap();
+        assert_eq!(target.attempts, 1);
+        assert_eq!(target.state, OutboundState::Idle);
+        assert!(target.next_attempt_at > Instant::now());
+        assert_eq!(node.in_flight_outbound, 0);
+
+        let attempts = target.attempts;
+
+        for _ in 0..5 {
+            node.poll_once(u64::from(GENESIS_TIMESTAMP)).unwrap();
+        }
+
+        assert_eq!(node.outbound_targets.first().unwrap().attempts, attempts);
+        assert_eq!(node.in_flight_outbound, 0);
+
+        drop(node);
+        fs::remove_dir_all(directory).unwrap();
+    }
+}
