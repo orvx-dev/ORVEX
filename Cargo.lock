@@ -2461,6 +2461,7 @@ dependencies = [
  "orvex-node",
  "orvex-primitives",
  "qrcode",
+ "rand",
 ]
 
 [[package]]

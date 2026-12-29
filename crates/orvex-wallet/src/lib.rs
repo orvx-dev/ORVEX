@@ -14,6 +14,8 @@ use orvex_node::p2p_loop::{default_seed_peers, run_p2p_node_with_shutdown, P2pCo
 use orvex_node::runtime::NodeRuntime;
 use orvex_primitives::{COIN, NetworkId};
 use qrcode as qr_code;
+use rand::rngs::OsRng;
+use rand::TryRngCore;
 
 pub const LOGO_BYTES: &[u8] = include_bytes!("../../../docs/logo.png");
 
@@ -531,17 +533,24 @@ impl OrvexWalletApp {
     // --- key actions ---
 
     fn generate_key(&mut self) {
-        // Deterministic demo key from a fixed secret; in production use a CSPRNG.
-        let secret = [42u8; 32];
+        // Generate a cryptographically random secp256k1 private key via OsRng.
+        let mut rng = OsRng;
+        let mut secret = [0u8; 32];
+        rng.try_fill_bytes(&mut secret).unwrap();
+        // Reject all-zero secrets (invalid secp256k1 private key).
+        if secret.iter().all(|&b| b == 0) {
+            self.status = "key generation failed: invalid secret key".to_owned();
+            self.log("key generation failed: invalid secret key".to_owned());
+            return;
+        }
         match public_key_from_secret(secret) {
             Ok(public_key) => {
                 self.secret_key = Some(secret);
                 self.public_key_hex = encode_hex(&public_key);
                 self.address_qr = qr_code::QrCode::new(&self.public_key_hex).ok();
                 self.key_state = KeyState::Generated;
-                self.status =
-                    "Key pair generated (deterministic demo key)".to_owned();
-                self.log("generated new key pair".to_owned());
+                self.status = "Key pair generated (cryptographically random)".to_owned();
+                self.log("generated new key pair via OsRng".to_owned());
             }
             Err(error) => {
                 self.status = format!("key generation failed: {error:?}");
@@ -909,4 +918,43 @@ fn open_path(path: &Path) -> std::io::Result<()> {
         std::process::Command::new("xdg-open").arg(path).spawn()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orvex_crypto::public_key_from_secret;
+
+    #[test]
+    fn generated_keys_are_unique_and_nondeterministic() {
+        let mut rng = OsRng;
+
+        let mut secrets = Vec::new();
+        let mut public_keys = Vec::new();
+
+        for _ in 0..10 {
+            let mut secret = [0u8; 32];
+            rng.try_fill_bytes(&mut secret).unwrap();
+            assert!(!secret.iter().all(|&b| b == 0), "all-zero secret key");
+
+            let public_key = public_key_from_secret(secret).unwrap();
+
+            assert!(!secrets.contains(&secret), "duplicate secret key generated");
+            assert!(
+                !public_keys.contains(&public_key),
+                "duplicate public key generated"
+            );
+
+            secrets.push(secret);
+            public_keys.push(public_key);
+        }
+
+        // All public keys must be distinct (non-deterministic generation).
+        assert_eq!(public_keys.len(), 10);
+        assert_eq!(
+            public_keys.iter().collect::<std::collections::HashSet<_>>().len(),
+            10,
+            "public keys must all be unique"
+        );
+    }
 }

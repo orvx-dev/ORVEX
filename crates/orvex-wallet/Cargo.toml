@@ -13,3 +13,4 @@ orvex-primitives = { version = "0.1.0", path = "../orvex-primitives" }
 orvex-crypto = { version = "0.1.0", path = "../orvex-crypto" }
 orvex-genesis = { version = "0.1.0", path = "../orvex-genesis" }
 qrcode = "0.13"
+rand = "0.9"
