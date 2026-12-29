@@ -54,6 +54,7 @@ impl Default for Tab {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
 enum KeyState {
     None,
     Generated,
@@ -310,6 +311,25 @@ impl OrvexWalletApp {
                     ui.separator();
                     ui.label(egui::RichText::new("Mainnet").color(CYAN).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Data folder control.
+                        ui.label(egui::RichText::new("Data Dir").size(10.0).weak());
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.data_dir_input)
+                                .desired_width(220.0),
+                        );
+                        if ui.button("Apply Data Dir").clicked() {
+                            let new_dir = PathBuf::from(self.data_dir_input.trim());
+                            if new_dir.exists() || std::fs::create_dir_all(&new_dir).is_ok() {
+                                self.data_dir = new_dir;
+                                self.auto_detect_keystore();
+                                self.status = format!("data dir: {}", self.data_dir.display());
+                                self.log(format!("data dir set to {}", self.data_dir.display()));
+                            } else {
+                                self.status = "failed to create data dir".to_owned();
+                            }
+                        }
+                        ui.add_space(12.0);
                         if self.unlocked {
                             if ui.button("Lock Wallet").clicked() {
                                 self.lock_wallet();
@@ -372,22 +392,19 @@ impl OrvexWalletApp {
                             }
                         });
                     });
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
                     ui.label(
                         egui::RichText::new(format_orvx(spendable))
                             .size(32.0)
                             .color(ORANGE)
                             .strong(),
                     );
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    ui.columns(4, |cols| {
                         let node_color = if self.node_running { EMERALD } else { RED };
-                        let node_text = if self.node_running {
-                            "RUNNING"
-                        } else {
-                            "STOPPED"
-                        };
-                        ui.group(|ui| {
+                        let node_text = if self.node_running { "RUNNING" } else { "STOPPED" };
+
+                        cols[0].group(|ui| {
                             ui.set_min_width(0.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(egui::RichText::new("Immature").size(10.0).weak());
@@ -398,8 +415,7 @@ impl OrvexWalletApp {
                                 );
                             });
                         });
-                        ui.add_space(8.0);
-                        ui.group(|ui| {
+                        cols[1].group(|ui| {
                             ui.set_min_width(0.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(egui::RichText::new("Total ORVX").size(10.0).weak());
@@ -410,8 +426,7 @@ impl OrvexWalletApp {
                                 );
                             });
                         });
-                        ui.add_space(8.0);
-                        ui.group(|ui| {
+                        cols[2].group(|ui| {
                             ui.set_min_width(0.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(egui::RichText::new("Height").size(10.0).weak());
@@ -422,8 +437,7 @@ impl OrvexWalletApp {
                                 );
                             });
                         });
-                        ui.add_space(8.0);
-                        ui.group(|ui| {
+                        cols[3].group(|ui| {
                             ui.set_min_width(0.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(egui::RichText::new("Node").size(10.0).weak());
@@ -479,32 +493,79 @@ impl OrvexWalletApp {
                             egui::RichText::new("Wallet").size(14.0).color(ORANGE).strong(),
                         );
                         ui.add_space(6.0);
-                        if self.unlocked {
-                            match self.key_state {
-                                KeyState::None => {
-                                    if ui.button("Generate New Wallet").clicked() {
-                                        self.generate_key();
-                                    }
-                                    if ui.button("Import Existing Key").clicked() {
-                                        self.import_key();
-                                    }
-                                }
-                                KeyState::Generated | KeyState::Imported => {
-                                    ui.label(
-                                        egui::RichText::new("Key loaded in memory")
-                                            .color(CYAN),
-                                    );
-                                    if ui.button("Save Encrypted Keystore").clicked() {
-                                        self.save_keystore();
-                                    }
-                                    if ui.button("Clear Key").clicked() {
-                                        self.clear_key();
-                                    }
-                                }
-                                KeyState::Locked => {}
+                        // --- Top: Unlock Keystore (if wallet.keystore exists on disk) ---
+                        if self.keystore_path().exists() {
+                            ui.label(
+                                egui::RichText::new("Unlock Keystore").size(11.0).weak().color(CYAN),
+                            );
+                            ui.text_edit_singleline(&mut self.wallet_password);
+                            ui.add_space(2.0);
+                            if ui.button("Unlock Keystore").clicked() {
+                                self.load_keystore();
                             }
-                            if let Some(pending) = self.pending_backup_secret.clone() {
-                                ui.add_space(8.0);
+                            if self.unlock_pending {
+                                ui.label(
+                                    egui::RichText::new("Keystore detected — enter password above")
+                                        .size(10.0)
+                                        .weak(),
+                                );
+                            }
+                            ui.separator();
+                            ui.add_space(6.0);
+                        }
+
+                        // --- Always visible: Import Private Key ---
+                        ui.label(
+                            egui::RichText::new("Import Private Key (64-hex)")
+                                .size(11.0)
+                                .weak()
+                                .color(CYAN),
+                        );
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.secret_input)
+                                    .password(true)
+                                    .desired_width(220.0),
+                            );
+                            if ui.button("Import Private Key").clicked() {
+                                self.import_key();
+                            }
+                        });
+                        ui.add_space(6.0);
+
+                        // --- Always visible: Generate New Wallet ---
+                        if ui.button("Generate New Wallet").clicked() {
+                            self.generate_key();
+                        }
+
+                        // --- Once a key is active in memory: Save / Lock ---
+                        if self.key_state == KeyState::Generated || self.key_state == KeyState::Imported {
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new("Save Encrypted Keystore").size(11.0).weak().color(CYAN),
+                            );
+                            ui.text_edit_singleline(&mut self.wallet_password);
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Save Keystore").clicked() {
+                                    self.save_keystore();
+                                }
+                                if ui.button("Lock / Clear Key").clicked() {
+                                    self.lock_wallet();
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new("Key loaded in memory").color(CYAN),
+                            );
+                        }
+
+                        // --- Pending backup banner ---
+                        if let Some(pending) = self.pending_backup_secret.clone() {
+                            ui.add_space(8.0);
                                 egui::Frame::new()
                                     .fill(egui::Color32::from_rgb(0x2A, 0x1A, 0x00))
                                     .stroke(egui::Stroke::new(1.0, ORANGE))
@@ -532,22 +593,6 @@ impl OrvexWalletApp {
                                         });
                                     });
                             }
-                        } else {
-                            ui.label(egui::RichText::new("Wallet is locked").weak());
-                            ui.add_space(6.0);
-                            ui.text_edit_singleline(&mut self.wallet_password);
-                            ui.add_space(4.0);
-                            if ui.button("Unlock Wallet").clicked() {
-                                self.load_keystore();
-                            }
-                            if self.unlock_pending {
-                                ui.label(
-                                    egui::RichText::new("Keystore detected — enter password above")
-                                        .size(10.0)
-                                        .weak(),
-                                );
-                            }
-                        }
                     });
                 });
             ui.add_space(14.0);
@@ -1190,13 +1235,17 @@ impl eframe::App for OrvexWalletApp {
             self.tab_bar(ui);
             ui.add_space(10.0);
 
-            egui::Frame::new()
-                .fill(OBSIDIAN)
-                .inner_margin(egui::vec2(14.0, 14.0))
-                .show(ui, |ui| match self.active_tab {
-                    Tab::OverviewReceive => self.overview_receive_panel(ui),
-                    Tab::Send => self.send_panel(ui),
-                    Tab::NodeMiner => self.node_miner_panel(ui),
+            egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    egui::Frame::new()
+                        .fill(OBSIDIAN)
+                        .inner_margin(egui::vec2(14.0, 14.0))
+                        .show(ui, |ui| match self.active_tab {
+                            Tab::OverviewReceive => self.overview_receive_panel(ui),
+                            Tab::Send => self.send_panel(ui),
+                            Tab::NodeMiner => self.node_miner_panel(ui),
+                        });
                 });
 
             ui.add_space(10.0);
