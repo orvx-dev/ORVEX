@@ -5,6 +5,7 @@ edition.workspace = true
 
 license.workspace = true
 [dependencies]
-orvex-primitives = { version = "0.1.0", path = "../orvex-primitives" }
-orvex-transaction = { version = "0.1.0", path = "../orvex-transaction" }
+orvex-primitives = { version = "0.2.0", path = "../orvex-primitives" }
+orvex-transaction = { version = "0.2.0", path = "../orvex-transaction" }
 sha2 = "0.11.2"
+
