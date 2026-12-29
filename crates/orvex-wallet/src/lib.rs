@@ -171,6 +171,26 @@ impl OrvexWalletApp {
         self.copy_tooltip = Some(std::time::Instant::now());
     }
 
+    /// Ensure the chain runtime is loaded and refresh balance/height status.
+    /// Called after key import/generate, Apply, and block mining so the UI
+    /// reflects the latest chain state for the active key/data directory.
+    fn refresh_chain_status(&mut self) {
+        let _ = self.ensure_runtime();
+        let height = self.height();
+        let balance_msg = if let Some(balance) = self.balances() {
+            format!(
+                "height={} total={} spendable={} immature={}",
+                height,
+                format_orvx(balance.total),
+                format_orvx(balance.spendable),
+                format_orvx(balance.immature)
+            )
+        } else {
+            format!("height={} (no key loaded)", height)
+        };
+        self.log(format!("chain status refreshed: {balance_msg}"));
+    }
+
     // --- eframe::App UI ---
 
     fn style_ctx(ctx: &egui::Context) {
@@ -269,6 +289,7 @@ impl OrvexWalletApp {
                         "data directory set to {}",
                         self.data_dir.display()
                     ));
+                    self.refresh_chain_status();
                 }
             }
             if ui.button("Open").clicked()
@@ -549,6 +570,10 @@ impl OrvexWalletApp {
                 self.public_key_hex = encode_hex(&public_key);
                 self.address_qr = qr_code::QrCode::new(&self.public_key_hex).ok();
                 self.key_state = KeyState::Generated;
+                if self.mine_to.trim().is_empty() {
+                    self.mine_to = self.public_key_hex.clone();
+                }
+                self.refresh_chain_status();
                 self.status = "Key pair generated (cryptographically random)".to_owned();
                 self.log("generated new key pair via OsRng".to_owned());
             }
@@ -568,6 +593,10 @@ impl OrvexWalletApp {
                     self.public_key_hex = encode_hex(&public_key);
                     self.address_qr = qr_code::QrCode::new(&self.public_key_hex).ok();
                     self.key_state = KeyState::Imported;
+                    if self.mine_to.trim().is_empty() {
+                        self.mine_to = self.public_key_hex.clone();
+                    }
+                    self.refresh_chain_status();
                     self.status =
                         "Private key imported (in memory only)".to_owned();
                     self.log("imported private key (in memory only)".to_owned());
@@ -785,6 +814,7 @@ impl OrvexWalletApp {
         self.node_running = true;
         self.status = "Node + miner started".to_owned();
         self.log("started P2P node + miner".to_owned());
+        self.refresh_chain_status();
     }
 
     fn stop_node(&mut self) {
