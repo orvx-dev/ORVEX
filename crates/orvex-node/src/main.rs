@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orvex_crypto::public_key_from_secret;
 use orvex_genesis::ChainParams;
-use orvex_node::p2p_loop::{P2pConfig, run_p2p_node};
+use orvex_node::p2p_loop::{P2pConfig, default_seed_peers, run_p2p_node};
 use orvex_node::runtime::NodeRuntime;
 use orvex_primitives::{Amount, COIN, NetworkId, subsidy_at_height};
 
@@ -24,16 +24,17 @@ ORVEX node CLI
 Usage:
   orvex-node keygen
   orvex-node status [--network mainnet|testnet|regtest] [--data <path>]
-  orvex-node mine --pubkey <hex> [--blocks <n>] [--network mainnet|testnet|regtest] [--data <path>]
+  orvex-node mine --pubkey <hex> [--blocks <n>] [--threads <n>] [--network mainnet|testnet|regtest] [--data <path>]
   orvex-node balance --pubkey <hex> [--network mainnet|testnet|regtest] [--data <path>]
   orvex-node send (--privkey <64-hex> | --privkey-file <path>) --to <66-hex> --amount <satoshis> [--fee <satoshis>] [--network mainnet|testnet|regtest] [--data <path>]
-  orvex-node run [--listen <addr>] [--connect <addr>]... [--mine-to <66-hex>] [--network mainnet|testnet|regtest] [--data <path>]
+  orvex-node run [--listen <addr>] [--connect <addr>]... [--mine-to <66-hex>] [--threads <n>] [--no-seeds] [--network mainnet|testnet|regtest] [--data <path>]
 
 Defaults:
   --network regtest
   --data ./orvex-data
   --blocks 1
   --fee 0
+  --threads 1 (0 = auto-detect all available CPU cores)
   --listen 0.0.0.0:<network default port>
   ORVEX_PRIVKEY may be set to a 64-hex private key for send instead of --privkey/--privkey-file.";
 
@@ -49,6 +50,8 @@ struct CliOptions {
     listen: Option<SocketAddr>,
     connect: Vec<SocketAddr>,
     mine_to: Option<Vec<u8>>,
+    threads: usize,
+    no_seeds: bool,
 }
 
 impl CliOptions {
@@ -138,6 +141,8 @@ fn parse_options(args: &[String]) -> Result<CliOptions, String> {
         listen: None,
         connect: Vec::new(),
         mine_to: None,
+        threads: 1,
+        no_seeds: false,
     };
 
     let mut index = 0;
@@ -256,6 +261,15 @@ fn parse_options(args: &[String]) -> Result<CliOptions, String> {
 
                 options.mine_to = Some(bytes);
             }
+            "--threads" => {
+                let value = take_value(args, &mut index, "--threads")?;
+                options.threads = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --threads value: {value}"))?;
+            }
+            "--no-seeds" => {
+                options.no_seeds = true;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
 
@@ -346,11 +360,12 @@ fn command_mine(options: &CliOptions) -> Result<(), String> {
             .map_err(|_| "block timestamp exceeds the u32 range".to_string())?;
 
         let height = runtime
-            .build_mine_and_process_block(
+            .build_mine_and_process_block_with_threads(
                 timestamp,
                 block_time,
                 public_key.to_vec(),
                 u64::MAX,
+                options.threads,
             )
             .map_err(|error| format!("failed to mine block: {error:?}"))?;
 
@@ -422,13 +437,28 @@ fn command_run(options: &CliOptions) -> Result<(), String> {
         .listen
         .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], default_port)));
 
+    let mut connect = options.connect.clone();
+
+    if !options.no_seeds {
+        for seed in default_seed_peers(options.network) {
+            let address = seed
+                .parse::<SocketAddr>()
+                .map_err(|_| format!("invalid default seed peer address: {seed}"))?;
+
+            if !connect.contains(&address) {
+                connect.push(address);
+            }
+        }
+    }
+
     let config = P2pConfig {
         listen,
-        connect: options.connect.clone(),
+        connect,
         mine_to: options.mine_to.clone(),
         network: options.network,
         data_directory: options.data.clone(),
         mine_interval: Duration::from_secs(1),
+        threads: options.threads,
     };
 
     run_p2p_node(config).map_err(|error| format!("p2p node failed: {error}"))
@@ -661,4 +691,48 @@ fn encode_hex(bytes: &[u8]) -> String {
 
 fn format_orvx(amount: Amount) -> String {
     format!("{}.{:08} ORVX", amount / COIN, amount % COIN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<CliOptions, String> {
+        let args: Vec<String> = args.iter().map(|value| (*value).to_owned()).collect();
+        parse_options(&args)
+    }
+
+    #[test]
+    fn threads_cli_defaults_to_one() {
+        let options = parse(&[]).unwrap();
+
+        assert_eq!(options.threads, 1);
+    }
+
+    #[test]
+    fn threads_cli_parses_explicit_and_auto_values() {
+        assert_eq!(parse(&["--threads", "0"]).unwrap().threads, 0);
+        assert_eq!(parse(&["--threads", "1"]).unwrap().threads, 1);
+        assert_eq!(parse(&["--threads", "8"]).unwrap().threads, 8);
+    }
+
+    #[test]
+    fn threads_cli_rejects_invalid_values() {
+        assert!(parse(&["--threads"]).is_err());
+        assert!(parse(&["--threads", "abc"]).is_err());
+        assert!(parse(&["--threads", "-1"]).is_err());
+    }
+
+    #[test]
+    fn no_seeds_flag_defaults_off_and_can_be_enabled() {
+        assert!(!parse(&[]).unwrap().no_seeds);
+        assert!(parse(&["--no-seeds"]).unwrap().no_seeds);
+    }
+
+    #[test]
+    fn default_seed_peers_are_empty_for_all_networks() {
+        for network in [NetworkId::Mainnet, NetworkId::Testnet, NetworkId::Regtest] {
+            assert!(default_seed_peers(network).is_empty());
+        }
+    }
 }

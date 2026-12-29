@@ -9,7 +9,7 @@ use orvex_transaction::Transaction;
 use crate::HeaderIndex;
 use crate::block_store::BlockStore;
 use crate::mempool::{Mempool, MempoolError};
-use crate::mining::mine_block;
+use crate::mining::mine_block_with_threads;
 use crate::network::{MessageCommand, NetworkMessage, ORVEX_PROTOCOL_VERSION};
 use crate::recovery::{RecoveryError, RecoveryState, recover_chain};
 use crate::sync::{
@@ -459,9 +459,19 @@ impl NodeRuntime {
 
     pub fn mine_and_process_block(
         &mut self,
+        candidate: Block,
+        current_time: u64,
+        max_attempts: u64,
+    ) -> Result<Height, RecoveryError> {
+        self.mine_and_process_block_with_threads(candidate, current_time, max_attempts, 1)
+    }
+
+    pub fn mine_and_process_block_with_threads(
+        &mut self,
         mut candidate: Block,
         current_time: u64,
         max_attempts: u64,
+        threads: usize,
     ) -> Result<Height, RecoveryError> {
         let next_height = self
             .height
@@ -485,12 +495,13 @@ impl NodeRuntime {
         candidate.header.previous_block_hash = previous.hash();
         candidate.header.difficulty_bits = expected_bits;
 
-        let mined = mine_block(
+        let mined = mine_block_with_threads(
             candidate,
             median_time_past,
             current_time,
             self.pow_limit_bits,
             max_attempts,
+            threads,
         )
         .map_err(|error| RecoveryError::Mining(format!("{error:?}")))?;
 
@@ -503,6 +514,23 @@ impl NodeRuntime {
         current_time: u64,
         miner_locking_script: Vec<u8>,
         max_attempts: u64,
+    ) -> Result<Height, RecoveryError> {
+        self.build_mine_and_process_block_with_threads(
+            timestamp,
+            current_time,
+            miner_locking_script,
+            max_attempts,
+            1,
+        )
+    }
+
+    pub fn build_mine_and_process_block_with_threads(
+        &mut self,
+        timestamp: u32,
+        current_time: u64,
+        miner_locking_script: Vec<u8>,
+        max_attempts: u64,
+        threads: usize,
     ) -> Result<Height, RecoveryError> {
         let next_height = self
             .height
@@ -554,7 +582,7 @@ impl NodeRuntime {
         )
         .map_err(|error| RecoveryError::Template(format!("{error:?}")))?;
 
-        self.mine_and_process_block(candidate, current_time, max_attempts)
+        self.mine_and_process_block_with_threads(candidate, current_time, max_attempts, threads)
     }
 
     pub fn handle_sync_message(

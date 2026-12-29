@@ -661,3 +661,5 @@ pub mod peer_manager;
 pub mod sync;
 
 pub mod p2p_loop;
+
+pub use p2p_loop::default_seed_peers;

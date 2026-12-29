@@ -6,10 +6,12 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use orvex_block::Block;
 use orvex_genesis::ChainParams;
-use orvex_primitives::NetworkId;
+use orvex_primitives::{COIN, Height, NetworkId};
 
-use crate::network::{NetworkMessage, ORVEX_PROTOCOL_VERSION, PeerVersion};
+use crate::mining::resolve_thread_count;
+use crate::network::{MessageCommand, NetworkMessage, ORVEX_PROTOCOL_VERSION, PeerVersion};
 use crate::peer_manager::{PeerManager, PeerManagerError, PeerServer};
 use crate::recovery::RecoveryError;
 use crate::runtime::NodeRuntime;
@@ -57,6 +59,18 @@ struct OutboundTarget {
     state: OutboundState,
 }
 
+/// Built-in default seed peers for each network.
+///
+/// The slices are intentionally empty for now so a deployment address can be
+/// added in one place before release.
+pub fn default_seed_peers(network: NetworkId) -> &'static [&'static str] {
+    match network {
+        NetworkId::Mainnet => &[],
+        NetworkId::Testnet => &[],
+        NetworkId::Regtest => &[],
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct P2pConfig {
     pub listen: SocketAddr,
@@ -65,6 +79,7 @@ pub struct P2pConfig {
     pub network: NetworkId,
     pub data_directory: PathBuf,
     pub mine_interval: Duration,
+    pub threads: usize,
 }
 
 impl P2pConfig {
@@ -78,6 +93,7 @@ impl P2pConfig {
             network,
             data_directory: data_directory.into(),
             mine_interval: DEFAULT_MINE_INTERVAL,
+            threads: 1,
         }
     }
 
@@ -93,6 +109,11 @@ impl P2pConfig {
 
     pub fn with_mine_to(mut self, mine_to: Option<Vec<u8>>) -> Self {
         self.mine_to = mine_to;
+        self
+    }
+
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads;
         self
     }
 }
@@ -150,6 +171,7 @@ pub struct P2pNode {
     in_flight_outbound: usize,
     mine_to: Option<Vec<u8>>,
     mine_interval: Duration,
+    threads: usize,
     next_mine_at: Instant,
     local_nonce: u64,
     peer_reputation: HashMap<IpAddr, PeerReputation>,
@@ -205,6 +227,7 @@ impl P2pNode {
             in_flight_outbound: 0,
             mine_to: config.mine_to.clone(),
             mine_interval,
+            threads: resolve_thread_count(config.threads),
             next_mine_at: Instant::now(),
             local_nonce: generate_nonce(),
             peer_reputation: HashMap::new(),
@@ -229,6 +252,10 @@ impl P2pNode {
 
     pub fn pending_handshake_count(&self) -> usize {
         self.manager.pending_count()
+    }
+
+    pub fn active_threads(&self) -> usize {
+        self.threads
     }
 
     pub fn poll_once(&mut self, current_time: u64) -> Result<(), P2pError> {
@@ -512,6 +539,9 @@ impl P2pNode {
                     }
                 };
 
+                let is_block_message = message.command == MessageCommand::Block;
+                let previous_height = self.runtime.height();
+                let previous_tip = self.runtime.headers().hash_at(previous_height);
                 let outcome = match self
                     .runtime
                     .handle_sync_message_with_relay(message, current_time)
@@ -537,6 +567,20 @@ impl P2pNode {
                         continue;
                     }
                 };
+
+                if is_block_message {
+                    let new_height = self.runtime.height();
+                    let new_tip = self.runtime.headers().hash_at(new_height);
+
+                    if (new_height != previous_height || new_tip != previous_tip)
+                        && let Ok(block) = self.runtime.block_store().read_block(new_height)
+                    {
+                        println!(
+                            "{}",
+                            format_block_status(new_height, &block, self.manager.peer_count())
+                        );
+                    }
+                }
 
                 let mut send_failed = false;
 
@@ -614,11 +658,12 @@ impl P2pNode {
         let timestamp =
             u32::try_from(block_time).map_err(|_| P2pError::TimestampOutOfRange)?;
 
-        let height = self.runtime.build_mine_and_process_block(
+        let height = self.runtime.build_mine_and_process_block_with_threads(
             timestamp,
             block_time,
             miner_script,
             u64::MAX,
+            self.threads,
         )?;
 
         let block = self
@@ -629,6 +674,10 @@ impl P2pNode {
         let message = block_message(&block)?;
 
         self.broadcast(&message);
+        println!(
+            "{}",
+            format_block_status(height, &block, self.peer_count())
+        );
         self.next_mine_at = Instant::now() + self.mine_interval;
         Ok(())
     }
@@ -656,7 +705,57 @@ pub fn run_p2p_node_with_shutdown(
     shutdown: &AtomicBool,
 ) -> Result<(), P2pError> {
     let mut node = P2pNode::bind(&config, unix_time())?;
+
+    println!("network: {}", network_name(config.network));
+    println!("listen: {}", node.local_address()?);
+
+    if config.mine_to.is_some() {
+        println!("threads: {}", node.active_threads());
+    }
+
+    println!("peers: {}", node.peer_count());
+
     node.run_until(shutdown)
+}
+
+fn network_name(network: NetworkId) -> &'static str {
+    match network {
+        NetworkId::Mainnet => "mainnet",
+        NetworkId::Testnet => "testnet",
+        NetworkId::Regtest => "regtest",
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut output = String::with_capacity(bytes.len() * 2);
+
+    for byte in bytes {
+        write!(&mut output, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+
+    output
+}
+
+fn format_orvx(amount: u64) -> String {
+    format!("{}.{:08} ORVX", amount / COIN, amount % COIN)
+}
+
+fn format_block_status(height: Height, block: &Block, peers: usize) -> String {
+    let reward = block
+        .transactions
+        .first()
+        .and_then(|transaction| transaction.outputs.first())
+        .map_or(0, |output| output.amount);
+    let transaction_count = block.transactions.len();
+    let transaction_label = if transaction_count == 1 { "tx" } else { "txs" };
+
+    format!(
+        "[{height}] {} | {} / {transaction_count} {transaction_label} | peers: {peers}",
+        encode_hex(block.hash().as_bytes()),
+        format_orvx(reward)
+    )
 }
 
 fn unix_time() -> u64 {
