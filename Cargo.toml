@@ -8,6 +8,7 @@ members = [
     "crates/orvex-consensus",
     "crates/orvex-genesis",
     "crates/orvex-node",
+    "crates/orvex-wallet",
 ]
 
 [workspace.package]
