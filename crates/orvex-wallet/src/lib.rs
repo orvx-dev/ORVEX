@@ -44,9 +44,9 @@ const WHITE: egui::Color32 = egui::Color32::WHITE;
 const BLACK: egui::Color32 = egui::Color32::BLACK;
 const TEXT_MAIN: egui::Color32 = egui::Color32::from_rgb(0xE6, 0xEC, 0xF5);
 const TEXT_DIM: egui::Color32 = egui::Color32::from_rgb(0x8A, 0x96, 0xAA);
+const PILL_TEXT: egui::Color32 = egui::Color32::from_rgb(203, 213, 225);
 
 const KEYSTORE_FILENAME: &str = "wallet.keystore";
-const DEFAULT_DATA_DIR: &str = "./mainnet-data";
 const QR_CARD_SIZE: f32 = 184.0;
 const QR_PADDING: f32 = 14.0;
 const MIN_PASSWORD_CHARS: usize = 6;
@@ -162,10 +162,12 @@ pub struct OrvexWalletApp {
 
 impl Default for OrvexWalletApp {
     fn default() -> Self {
+        let data_dir = default_data_dir();
+        let data_dir_input = data_dir.display().to_string();
         Self {
             network: NetworkId::Mainnet,
-            data_dir: PathBuf::from(DEFAULT_DATA_DIR),
-            data_dir_input: DEFAULT_DATA_DIR.to_owned(),
+            data_dir,
+            data_dir_input,
             screen: Screen::Welcome,
             active_tab: Tab::OverviewReceive,
             draft_mnemonic: None,
@@ -528,7 +530,24 @@ impl OrvexWalletApp {
         self.data_dir = new_dir;
         self.data_dir_input = self.data_dir.display().to_string();
         self.log(format!("data folder set to {}", self.data_dir.display()));
-        self.auto_detect_keystore();
+        if self.keystore_path().exists() {
+            self.auto_detect_keystore();
+        } else {
+            // Keep the current onboarding screen so the user can continue
+            // creating/restoring without losing form input.
+            match self.screen {
+                Screen::Unlock | Screen::Dashboard => self.screen = Screen::Welcome,
+                Screen::Welcome | Screen::CreateWallet | Screen::RestoreWallet => {}
+            }
+            self.unlock_error = None;
+            self.set_status(
+                format!(
+                    "Data folder set to {} — no wallet.keystore found there yet",
+                    self.data_dir.display()
+                ),
+                false,
+            );
+        }
     }
 
     fn on_network_changed(&mut self) {
@@ -983,9 +1002,62 @@ impl OrvexWalletApp {
         }
     }
 
+    fn data_folder_bar(&mut self, ui: &mut egui::Ui) {
+        let mut apply_clicked = false;
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let row_width = 520.0;
+            let pad = ((ui.available_width() - row_width) * 0.5).max(0.0);
+            ui.add_space(pad);
+            ui.label(
+                egui::RichText::new("Data Folder")
+                    .size(10.5)
+                    .color(TEXT_DIM),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.data_dir_input)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(360.0)
+                    .hint_text("Path to mainnet-data folder"),
+            );
+            if ui.button("Apply").clicked() {
+                apply_clicked = true;
+            }
+        });
+        if apply_clicked {
+            self.apply_data_dir();
+        }
+    }
+
+    fn pill(ui: &mut egui::Ui, selected: bool, text: &str) -> egui::Response {
+        let text_color = if selected { WHITE } else { PILL_TEXT };
+        let fill = if selected {
+            egui::Color32::from_rgb(0x4A, 0x27, 0x0A)
+        } else {
+            GLASS_BG_ALT
+        };
+        let stroke = if selected {
+            egui::Stroke::new(1.0, ORANGE)
+        } else {
+            egui::Stroke::new(1.0, GLASS_STROKE)
+        };
+        ui.add(
+            egui::Button::new(
+                egui::RichText::new(text)
+                    .size(13.0)
+                    .color(text_color)
+                    .strong(),
+            )
+            .selected(selected)
+            .fill(fill)
+            .stroke(stroke),
+        )
+    }
+
     // --- welcome / onboarding ---
 
     fn welcome_screen(&mut self, ui: &mut egui::Ui) {
+        self.data_folder_bar(ui);
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
@@ -1102,6 +1174,7 @@ impl OrvexWalletApp {
     }
 
     fn create_wallet_screen(&mut self, ui: &mut egui::Ui) {
+        self.data_folder_bar(ui);
         let mnemonic = self.draft_mnemonic.clone().unwrap_or_default();
         let words: Vec<String> = mnemonic.split(' ').map(str::to_owned).collect();
         let copied = recently(self.mnemonic_copied_at);
@@ -1227,6 +1300,7 @@ impl OrvexWalletApp {
     }
 
     fn restore_wallet_screen(&mut self, ui: &mut egui::Ui) {
+        self.data_folder_bar(ui);
         let mut restore_clicked = false;
         let mut back_clicked = false;
 
@@ -1255,16 +1329,24 @@ impl OrvexWalletApp {
                             ui.add_space(14.0);
 
                             ui.horizontal(|ui| {
-                                ui.selectable_value(
-                                    &mut self.restore_mode,
-                                    RestoreMode::Phrase,
-                                    egui::RichText::new("12-Word Phrase").strong(),
-                                );
-                                ui.selectable_value(
-                                    &mut self.restore_mode,
-                                    RestoreMode::PrivateKey,
-                                    egui::RichText::new("Private Key (64-hex)").strong(),
-                                );
+                                if Self::pill(
+                                    ui,
+                                    self.restore_mode == RestoreMode::Phrase,
+                                    "12-Word Phrase",
+                                )
+                                .clicked()
+                                {
+                                    self.restore_mode = RestoreMode::Phrase;
+                                }
+                                if Self::pill(
+                                    ui,
+                                    self.restore_mode == RestoreMode::PrivateKey,
+                                    "Private Key (64-hex)",
+                                )
+                                .clicked()
+                                {
+                                    self.restore_mode = RestoreMode::PrivateKey;
+                                }
                             });
                             ui.add_space(8.0);
 
@@ -1356,6 +1438,7 @@ impl OrvexWalletApp {
     }
 
     fn unlock_screen(&mut self, ui: &mut egui::Ui) {
+        self.data_folder_bar(ui);
         let mut unlock_clicked = false;
         let mut different_clicked = false;
 
@@ -1593,21 +1676,17 @@ impl OrvexWalletApp {
             .inner_margin(egui::vec2(2.0, 4.0))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(
-                        &mut self.active_tab,
-                        Tab::OverviewReceive,
-                        egui::RichText::new("Overview & Receive").strong(),
-                    );
-                    ui.selectable_value(
-                        &mut self.active_tab,
-                        Tab::Send,
-                        egui::RichText::new("Send ORVX").strong(),
-                    );
-                    ui.selectable_value(
-                        &mut self.active_tab,
-                        Tab::NodeMiner,
-                        egui::RichText::new("Node & Miner").strong(),
-                    );
+                    if Self::pill(ui, self.active_tab == Tab::OverviewReceive, "Overview & Receive")
+                        .clicked()
+                    {
+                        self.active_tab = Tab::OverviewReceive;
+                    }
+                    if Self::pill(ui, self.active_tab == Tab::Send, "Send ORVX").clicked() {
+                        self.active_tab = Tab::Send;
+                    }
+                    if Self::pill(ui, self.active_tab == Tab::NodeMiner, "Node & Miner").clicked() {
+                        self.active_tab = Tab::NodeMiner;
+                    }
                 });
             });
     }
@@ -2310,6 +2389,19 @@ fn format_sats(sats: u64) -> String {
 
 fn format_orvx(amount: u64) -> String {
     format!("{} ORVX", format_sats(amount))
+}
+
+fn default_data_dir() -> PathBuf {
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|parent| parent.join("mainnet-data")))
+    {
+        return dir;
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        return PathBuf::from(appdata).join("ORVEX").join("mainnet-data");
+    }
+    PathBuf::from("mainnet-data")
 }
 
 fn now_secs() -> u64 {
