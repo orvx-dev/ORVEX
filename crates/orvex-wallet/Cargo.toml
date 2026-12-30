@@ -12,6 +12,7 @@ orvex-node = { version = "0.2.0", path = "../orvex-node" }
 orvex-primitives = { version = "0.2.0", path = "../orvex-primitives" }
 orvex-crypto = { version = "0.2.0", path = "../orvex-crypto" }
 orvex-genesis = { version = "0.2.0", path = "../orvex-genesis" }
+arboard = "3.7"
 qrcode = "0.13"
 rand = "0.9"
 sha2 = "0.11"

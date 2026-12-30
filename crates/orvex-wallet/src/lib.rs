@@ -1,7 +1,8 @@
 // ORVEX Graphical Desktop Wallet (eframe / egui) v0.2.0.
 // Pure Rust, standalone binary: orvex-wallet.exe.
 // No consensus rules are altered here; all chain logic calls orvex-node library APIs.
-// Zero backdoors: keys never leave memory unencrypted; console hidden in release builds.
+// Zero backdoors, zero telemetry: keys are generated with OsRng and only ever
+// leave memory encrypted inside wallet.keystore.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -9,57 +10,75 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use orvex_crypto::public_key_from_secret;
-use orvex_node::p2p_loop::{run_p2p_node_with_shutdown, P2pConfig};
+use orvex_node::p2p_loop::{P2pConfig, P2pNode};
 use orvex_node::runtime::NodeRuntime;
 use orvex_primitives::{COIN, NetworkId};
 use qrcode as qr_code;
-use rand::rngs::OsRng;
-use rand::TryRngCore;
-use sha2::{Digest, Sha256};
+
+pub mod keystore;
+pub mod seed;
+pub mod wordlist;
 
 pub const LOGO_BYTES: &[u8] = include_bytes!("../../../docs/logo.png");
 
 pub const APP_NAME: &str = "ORVEX Wallet";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-// --- Futuristic 2026 theme colors ---
+// --- Cyber-dark 2026 theme palette ---
 const OBSIDIAN: egui::Color32 = egui::Color32::from_rgb(0x0B, 0x0E, 0x14);
 const GLASS_BG: egui::Color32 = egui::Color32::from_rgb(0x13, 0x18, 0x22);
+const GLASS_BG_ALT: egui::Color32 = egui::Color32::from_rgb(0x17, 0x1E, 0x2A);
 const GLASS_STROKE: egui::Color32 = egui::Color32::from_rgb(0x22, 0x2B, 0x3A);
 const ORANGE: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x6B, 0x00);
+const ORANGE_DIM: egui::Color32 = egui::Color32::from_rgb(0x7A, 0x35, 0x00);
 const CYAN: egui::Color32 = egui::Color32::from_rgb(0x00, 0xE5, 0xFF);
 const EMERALD: egui::Color32 = egui::Color32::from_rgb(0x10, 0xB9, 0x81);
 const RED: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x44, 0x44);
 const WHITE: egui::Color32 = egui::Color32::WHITE;
 const BLACK: egui::Color32 = egui::Color32::BLACK;
+const TEXT_MAIN: egui::Color32 = egui::Color32::from_rgb(0xE6, 0xEC, 0xF5);
+const TEXT_DIM: egui::Color32 = egui::Color32::from_rgb(0x8A, 0x96, 0xAA);
 
 const KEYSTORE_FILENAME: &str = "wallet.keystore";
+const DEFAULT_DATA_DIR: &str = "./mainnet-data";
 const QR_CARD_SIZE: f32 = 184.0;
 const QR_PADDING: f32 = 14.0;
+const MIN_PASSWORD_CHARS: usize = 6;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Welcome,
+    CreateWallet,
+    RestoreWallet,
+    Unlock,
+    Dashboard,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Tab {
+    #[default]
     OverviewReceive,
     Send,
     NodeMiner,
 }
 
-impl Default for Tab {
-    fn default() -> Self {
-        Tab::OverviewReceive
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestoreMode {
+    Phrase,
+    PrivateKey,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum KeyState {
     None,
     Generated,
-    Imported,
-    Locked,
+    Restored,
 }
 
 #[derive(Clone)]
@@ -68,30 +87,55 @@ struct SendStatus {
     fee: u64,
 }
 
+enum NodeEvent {
+    Log(String),
+    Block(u64),
+    Failed(String),
+}
+
 pub struct OrvexWalletApp {
-    // --- identity / data dir ---
+    // --- network / data dir ---
     network: NetworkId,
     data_dir: PathBuf,
     data_dir_input: String,
-    unlocked: bool,
 
-    // --- wallet state ---
+    // --- screen / navigation ---
+    screen: Screen,
+    active_tab: Tab,
+
+    // --- create wizard ---
+    draft_mnemonic: Option<String>,
+    draft_secret: Option<[u8; 32]>,
+    create_password: String,
+    create_password_confirm: String,
+    mnemonic_copied_at: Option<Instant>,
+    create_error: Option<String>,
+
+    // --- restore wizard ---
+    restore_mode: RestoreMode,
+    restore_phrase: String,
+    restore_private_key: String,
+    restore_password: String,
+    restore_password_confirm: String,
+    restore_error: Option<String>,
+
+    // --- unlock screen ---
+    unlock_password: String,
+    unlock_error: Option<String>,
+
+    // --- wallet session ---
+    unlocked: bool,
     key_state: KeyState,
     secret_key: Option<[u8; 32]>,
     public_key_hex: String,
-    secret_input: String,
-    pending_backup_secret: Option<String>,
-    copy_tooltip: Option<std::time::Instant>,
     address_qr: Option<qr_code::QrCode>,
-
-    // --- keystore ---
-    wallet_password: String,
-    unlock_pending: bool,
+    address_copied_at: Option<Instant>,
 
     // --- runtime ---
     runtime: Option<Arc<Mutex<NodeRuntime>>>,
     runtime_error: Option<String>,
     status: String,
+    status_is_error: bool,
 
     // --- send form ---
     send_recipient: String,
@@ -99,56 +143,75 @@ pub struct OrvexWalletApp {
     send_fee_orvx: String,
     send_status: Option<SendStatus>,
     send_error: Option<String>,
+    txid_copied_at: Option<Instant>,
 
-    // --- miner / p2p ---
+    // --- miner / p2p node ---
     mine_to: String,
     threads: usize,
     connect_peer: String,
     node_running: bool,
     node_shutdown: Option<Arc<AtomicBool>>,
-    node_thread: Option<std::thread::JoinHandle<()>>,
+    node_thread: Option<thread::JoinHandle<()>>,
+    node_rx: Option<Receiver<NodeEvent>>,
+    observed_height: u64,
+    chain_dirty: bool,
+    last_chain_refresh: Option<Instant>,
     logs: VecDeque<String>,
     max_logs: usize,
-
-    // --- UI ---
-    active_tab: Tab,
 }
 
 impl Default for OrvexWalletApp {
     fn default() -> Self {
         Self {
             network: NetworkId::Mainnet,
-            data_dir: PathBuf::from("./orvex-mainnet-data"),
-            data_dir_input: "./orvex-mainnet-data".to_owned(),
+            data_dir: PathBuf::from(DEFAULT_DATA_DIR),
+            data_dir_input: DEFAULT_DATA_DIR.to_owned(),
+            screen: Screen::Welcome,
+            active_tab: Tab::OverviewReceive,
+            draft_mnemonic: None,
+            draft_secret: None,
+            create_password: String::new(),
+            create_password_confirm: String::new(),
+            mnemonic_copied_at: None,
+            create_error: None,
+            restore_mode: RestoreMode::Phrase,
+            restore_phrase: String::new(),
+            restore_private_key: String::new(),
+            restore_password: String::new(),
+            restore_password_confirm: String::new(),
+            restore_error: None,
+            unlock_password: String::new(),
+            unlock_error: None,
             unlocked: false,
             key_state: KeyState::None,
             secret_key: None,
             public_key_hex: String::new(),
-            secret_input: String::new(),
-            pending_backup_secret: None,
-            copy_tooltip: None,
             address_qr: None,
-            wallet_password: String::new(),
-            unlock_pending: false,
+            address_copied_at: None,
             runtime: None,
             runtime_error: None,
-            status: "Locked — enter wallet password".to_owned(),
+            status: "Ready".to_owned(),
+            status_is_error: false,
             send_recipient: String::new(),
             send_amount_orvx: String::new(),
             send_fee_orvx: "0.0001".to_owned(),
             send_status: None,
             send_error: None,
+            txid_copied_at: None,
             mine_to: String::new(),
             threads: std::thread::available_parallelism()
-                .map(|n| n.get().max(1) / 2)
+                .map(|n| (n.get() / 2).max(1))
                 .unwrap_or(1),
             connect_peer: String::new(),
             node_running: false,
             node_shutdown: None,
             node_thread: None,
+            node_rx: None,
+            observed_height: 0,
+            chain_dirty: false,
+            last_chain_refresh: None,
             logs: VecDeque::new(),
             max_logs: 500,
-            active_tab: Tab::OverviewReceive,
         }
     }
 }
@@ -160,304 +223,1374 @@ impl OrvexWalletApp {
         app
     }
 
+    // --- paths & persistence ---
+
     fn keystore_path(&self) -> PathBuf {
         self.data_dir.join(KEYSTORE_FILENAME)
     }
 
-    fn derive_key(password: &str, salt: &[u8]) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(password.as_bytes());
-        hasher.update(salt);
-        hasher.finalize().into()
-    }
-
-    fn encrypt_secret(secret: &[u8; 32], password: &str) -> Result<Vec<u8>, String> {
-        let salt: [u8; 16] = rand::random();
-        let key = Self::derive_key(password, &salt);
-        let mut out = Vec::with_capacity(16 + 32);
-        out.extend_from_slice(&salt);
-        for (i, b) in secret.iter().enumerate() {
-            out.push(b ^ key[i % 32]);
-        }
-        Ok(out)
-    }
-
-    fn decrypt_secret(data: &[u8], password: &str) -> Result<[u8; 32], String> {
-        if data.len() != 16 + 32 {
-            return Err("keystore: corrupt data length".to_owned());
-        }
-        let (salt, body) = data.split_at(16);
-        let key = Self::derive_key(password, salt);
-        let mut out = [0u8; 32];
-        for (i, b) in body.iter().enumerate() {
-            out[i] = b ^ key[i % 32];
-        }
-        Ok(out)
-    }
-
-    fn save_keystore(&mut self) {
-        let Some(secret) = self.secret_key else {
-            self.status = "No key to save".to_owned();
-            return;
-        };
-        if self.wallet_password.trim().is_empty() {
-            self.status = "Enter a wallet password".to_owned();
-            return;
-        }
-        match Self::encrypt_secret(&secret, &self.wallet_password) {
-            Ok(data) => {
-                let path = self.keystore_path();
-                if let Err(e) = std::fs::create_dir_all(&self.data_dir) {
-                    self.status = format!("failed to create data dir: {e}");
-                    return;
-                }
-                match std::fs::write(&path, data) {
-                    Ok(()) => {
-                        self.status = format!("wallet saved to {}", path.display());
-                        self.log(format!("saved encrypted keystore to {}", path.display()));
-                    }
-                    Err(e) => {
-                        self.status = format!("failed to write keystore: {e}");
-                        self.log(format!("keystore write error: {e}"));
-                    }
-                }
-            }
-            Err(e) => {
-                self.status = format!("encryption failed: {e}");
-                self.log(format!("keystore encryption error: {e}"));
-            }
-        }
-    }
-
-    fn load_keystore(&mut self) {
+    fn save_keystore_bytes(&self, secret: &[u8; 32], password: &str) -> Result<PathBuf, String> {
+        let data = keystore::encrypt_secret(secret, password)?;
+        std::fs::create_dir_all(&self.data_dir)
+            .map_err(|e| format!("failed to create data folder: {e}"))?;
         let path = self.keystore_path();
-        let data = match std::fs::read(&path) {
-            Ok(d) => d,
-            Err(_) => {
-                self.status = "No keystore found".to_owned();
-                return;
-            }
-        };
-        if self.wallet_password.trim().is_empty() {
-            self.status = "Enter wallet password to unlock".to_owned();
-            return;
+        let tmp_path = self.data_dir.join("wallet.keystore.tmp");
+        std::fs::write(&tmp_path, &data)
+            .map_err(|e| format!("failed to write keystore: {e}"))?;
+        if path.exists() {
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("failed to replace existing keystore: {e}"))?;
         }
-        match Self::decrypt_secret(&data, &self.wallet_password) {
-            Ok(secret) => match public_key_from_secret(secret) {
-                Ok(public_key) => {
-                    self.secret_key = Some(secret);
-                    self.public_key_hex = encode_hex(&public_key);
-                    self.address_qr = qr_code::QrCode::new(&self.public_key_hex).ok();
-                    self.key_state = KeyState::Imported;
-                    self.unlocked = true;
-                    self.status = "Wallet unlocked".to_owned();
-                    self.log("unlocked wallet from keystore".to_owned());
-                }
-                Err(_) => {
-                    self.status = "Invalid keystore data".to_owned();
-                }
-            },
-            Err(e) => {
-                self.status = format!("unlock failed: {e}");
-            }
-        }
+        std::fs::rename(&tmp_path, &path)
+            .map_err(|e| format!("failed to save keystore: {e}"))?;
+        Ok(path)
     }
 
     fn auto_detect_keystore(&mut self) {
-        let path = self.keystore_path();
-        if path.exists() {
-            self.status = "Keystore found — enter password and click Unlock".to_owned();
-            self.unlock_pending = true;
+        if self.keystore_path().exists() {
+            self.screen = Screen::Unlock;
+            self.unlock_password.clear();
+            self.unlock_error = None;
+            self.set_status("Keystore found — enter your wallet password to unlock", false);
+        } else {
+            self.screen = Screen::Welcome;
+            self.set_status(
+                format!("No wallet found in {} — create or restore a wallet", self.data_dir.display()),
+                false,
+            );
         }
     }
 
-    // --- eframe::App UI ---
-
-    fn style_ctx(ctx: &egui::Context) {
-        ctx.style_mut_of(egui::Theme::Dark, |style| {
-            style.visuals.panel_fill = OBSIDIAN;
-            style.visuals.window_fill = OBSIDIAN;
-            style.visuals.widgets.noninteractive.bg_fill = GLASS_BG;
-            style.visuals.widgets.active.bg_fill = ORANGE;
-            style.visuals.widgets.inactive.bg_fill = GLASS_BG;
-            style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(0x1A, 0x21, 0x2E);
-            style.visuals.widgets.open.bg_fill = GLASS_BG;
-            style.visuals.extreme_bg_color = OBSIDIAN;
-            style.spacing.item_spacing = egui::vec2(12.0, 8.0);
-            style.visuals.window_stroke = egui::Stroke::new(1.0, GLASS_STROKE);
-            style.visuals.window_corner_radius = egui::CornerRadius::same(12);
-        });
-        ctx.set_visuals(egui::Visuals::dark());
+    fn set_status(&mut self, message: impl Into<String>, is_error: bool) {
+        self.status = message.into();
+        self.status_is_error = is_error;
     }
 
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::new()
-            .fill(OBSIDIAN)
-            .inner_margin(egui::vec2(14.0, 10.0))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if !LOGO_BYTES.is_empty() {
-                        let image = egui::Image::from_bytes("orvex-logo", LOGO_BYTES)
-                            .fit_to_original_size(1.0)
-                            .max_width(32.0);
-                        ui.add(image);
-                    }
-                    ui.add_space(8.0);
-                    ui.heading(
-                        egui::RichText::new(format!("{} v{}", APP_NAME, VERSION))
-                            .color(ORANGE)
-                            .strong(),
-                    );
-                    ui.separator();
-                    ui.label(egui::RichText::new("Mainnet").color(CYAN).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Data folder control.
-                        ui.label(egui::RichText::new("Data Dir").size(10.0).weak());
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.data_dir_input)
-                                .desired_width(220.0),
-                        );
-                        if ui.button("Apply Data Dir").clicked() {
-                            let new_dir = PathBuf::from(self.data_dir_input.trim());
-                            if new_dir.exists() || std::fs::create_dir_all(&new_dir).is_ok() {
-                                self.data_dir = new_dir;
-                                self.auto_detect_keystore();
-                                self.status = format!("data dir: {}", self.data_dir.display());
-                                self.log(format!("data dir set to {}", self.data_dir.display()));
-                            } else {
-                                self.status = "failed to create data dir".to_owned();
-                            }
-                        }
-                        ui.add_space(12.0);
-                        if self.unlocked {
-                            if ui.button("Lock Wallet").clicked() {
-                                self.lock_wallet();
-                            }
-                        } else if self.unlock_pending {
-                            ui.label(egui::RichText::new("Keystore found").weak());
-                            ui.add_space(6.0);
-                            if ui.button("Unlock Wallet").clicked() {
-                                self.load_keystore();
-                            }
-                        } else {
-                            ui.label(egui::RichText::new("No wallet").weak());
-                        }
-                    });
-                });
-            });
+    fn log(&mut self, message: impl Into<String>) {
+        let line = message.into();
+        if self.logs.len() >= self.max_logs {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(line);
+    }
+
+    // --- wizard navigation ---
+
+    fn go_to_welcome(&mut self) {
+        self.draft_mnemonic = None;
+        self.draft_secret = None;
+        self.create_password.clear();
+        self.create_password_confirm.clear();
+        self.create_error = None;
+        self.mnemonic_copied_at = None;
+        self.restore_phrase.clear();
+        self.restore_private_key.clear();
+        self.restore_password.clear();
+        self.restore_password_confirm.clear();
+        self.restore_error = None;
+        self.unlock_error = None;
+        self.unlock_password.clear();
+        self.screen = Screen::Welcome;
+        self.set_status("Choose to create a new wallet or restore an existing one", false);
+    }
+
+    fn begin_create_wallet(&mut self) {
+        match seed::generate_mnemonic_and_secret() {
+            Ok((mnemonic, secret)) => {
+                self.draft_mnemonic = Some(mnemonic);
+                self.draft_secret = Some(secret);
+                self.create_password.clear();
+                self.create_password_confirm.clear();
+                self.create_error = None;
+                self.mnemonic_copied_at = None;
+                self.screen = Screen::CreateWallet;
+                self.set_status("New 12-word recovery phrase generated with OS entropy", false);
+            }
+            Err(error) => {
+                self.set_status(format!("failed to generate wallet: {error}"), true);
+            }
+        }
+    }
+
+    fn begin_restore_wallet(&mut self) {
+        self.restore_mode = RestoreMode::Phrase;
+        self.restore_phrase.clear();
+        self.restore_private_key.clear();
+        self.restore_password.clear();
+        self.restore_password_confirm.clear();
+        self.restore_error = None;
+        self.screen = Screen::RestoreWallet;
+        self.set_status("Restore with a 12-word recovery phrase or a 64-hex private key", false);
+    }
+
+    fn validate_new_password(&self, password: &str, confirm: &str) -> Result<(), String> {
+        if password.chars().count() < MIN_PASSWORD_CHARS {
+            return Err(format!(
+                "wallet password must be at least {MIN_PASSWORD_CHARS} characters"
+            ));
+        }
+        if password != confirm {
+            return Err("passwords do not match".to_owned());
+        }
+        Ok(())
+    }
+
+    fn submit_create_wallet(&mut self) {
+        let Some(secret) = self.draft_secret else {
+            self.create_error = Some("No generated key in memory — go back and try again".to_owned());
+            return;
+        };
+        if let Err(error) = self.validate_new_password(&self.create_password, &self.create_password_confirm) {
+            self.create_error = Some(error);
+            return;
+        }
+        match self.save_keystore_bytes(&secret, &self.create_password) {
+            Ok(path) => {
+                let message = format!("Wallet created and encrypted — saved to {}", path.display());
+                self.log(format!("created new wallet and saved encrypted keystore to {}", path.display()));
+                self.draft_mnemonic = None;
+                self.draft_secret = None;
+                self.create_password.clear();
+                self.create_password_confirm.clear();
+                self.create_error = None;
+                self.finish_unlock(secret, KeyState::Generated, &message);
+            }
+            Err(error) => {
+                self.create_error = Some(error.clone());
+                self.set_status(format!("failed to save wallet: {error}"), true);
+            }
+        }
+    }
+
+    fn submit_restore_wallet(&mut self) {
+        let secret = match self.restore_mode {
+            RestoreMode::Phrase => seed::secret_from_mnemonic(&self.restore_phrase),
+            RestoreMode::PrivateKey => {
+                let decoded = decode_hex_secret(self.restore_private_key.trim());
+                match decoded {
+                    Ok(secret) => public_key_from_secret(secret)
+                        .map(|_| secret)
+                        .map_err(|_| "private key is not a valid secp256k1 key".to_owned()),
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        let secret = match secret {
+            Ok(secret) => secret,
+            Err(error) => {
+                self.restore_error = Some(error);
+                return;
+            }
+        };
+        if let Err(error) = self.validate_new_password(&self.restore_password, &self.restore_password_confirm) {
+            self.restore_error = Some(error);
+            return;
+        }
+        match self.save_keystore_bytes(&secret, &self.restore_password) {
+            Ok(path) => {
+                let message = format!("Wallet restored and encrypted — saved to {}", path.display());
+                self.log(format!("restored wallet and saved encrypted keystore to {}", path.display()));
+                self.restore_phrase.clear();
+                self.restore_private_key.clear();
+                self.restore_password.clear();
+                self.restore_password_confirm.clear();
+                self.restore_error = None;
+                self.finish_unlock(secret, KeyState::Restored, &message);
+            }
+            Err(error) => {
+                self.restore_error = Some(error.clone());
+                self.set_status(format!("failed to save wallet: {error}"), true);
+            }
+        }
+    }
+
+    fn submit_unlock(&mut self) {
+        if self.unlock_password.is_empty() {
+            self.unlock_error = Some("Enter your wallet password".to_owned());
+            return;
+        }
+        let data = match std::fs::read(self.keystore_path()) {
+            Ok(data) => data,
+            Err(error) => {
+                self.unlock_error = Some(format!("could not read wallet.keystore: {error}"));
+                return;
+            }
+        };
+        let secret = match keystore::decrypt_secret(&data, &self.unlock_password) {
+            Ok(secret) => secret,
+            Err(error) => {
+                self.unlock_error = Some(error);
+                self.set_status("Unlock failed — check your password", true);
+                return;
+            }
+        };
+        if public_key_from_secret(secret).is_err() {
+            self.unlock_error = Some("keystore contains an invalid secp256k1 key".to_owned());
+            return;
+        }
+        self.unlock_password.clear();
+        self.unlock_error = None;
+        self.log("unlocked wallet from encrypted keystore");
+        self.finish_unlock(secret, KeyState::Restored, "Wallet unlocked");
+    }
+
+    fn finish_unlock(&mut self, secret: [u8; 32], key_state: KeyState, message: &str) {
+        match public_key_from_secret(secret) {
+            Ok(public_key) => {
+                self.secret_key = Some(secret);
+                self.public_key_hex = encode_hex(&public_key);
+                self.address_qr = qr_code::QrCode::new(&self.public_key_hex).ok();
+                self.key_state = key_state;
+                self.unlocked = true;
+                self.mine_to = self.public_key_hex.clone();
+                self.address_copied_at = None;
+                self.send_error = None;
+                self.send_status = None;
+                self.active_tab = Tab::OverviewReceive;
+                self.screen = Screen::Dashboard;
+                self.log(format!("active address {}", self.public_key_hex));
+                self.set_status(message, false);
+                let _ = self.ensure_runtime();
+            }
+            Err(_) => {
+                self.set_status("invalid wallet secret key", true);
+            }
+        }
     }
 
     fn lock_wallet(&mut self) {
+        self.stop_node();
         self.secret_key = None;
         self.public_key_hex.clear();
         self.address_qr = None;
         self.key_state = KeyState::None;
-        self.secret_input.clear();
-        self.pending_backup_secret = None;
         self.unlocked = false;
         self.runtime = None;
-        self.status = "Wallet locked".to_owned();
-        self.log("wallet locked".to_owned());
+        self.runtime_error = None;
+        self.send_recipient.clear();
+        self.send_amount_orvx.clear();
+        self.send_status = None;
+        self.send_error = None;
+        self.txid_copied_at = None;
+        self.address_copied_at = None;
+        self.observed_height = 0;
+        self.chain_dirty = false;
+        self.last_chain_refresh = None;
+        self.unlock_password.clear();
+        self.unlock_error = None;
+        self.draft_mnemonic = None;
+        self.draft_secret = None;
+        self.create_password.clear();
+        self.create_password_confirm.clear();
+        self.restore_phrase.clear();
+        self.restore_private_key.clear();
+        self.restore_password.clear();
+        self.restore_password_confirm.clear();
+        self.log("wallet locked and secret key cleared from memory");
+        self.screen = if self.keystore_path().exists() {
+            Screen::Unlock
+        } else {
+            Screen::Welcome
+        };
+        self.set_status("Wallet locked — secret key cleared from memory", false);
     }
 
-    fn hero_balance_card(&mut self, ui: &mut egui::Ui) {
-        let balance = self.balances();
-        let height = self.height();
-        let spendable = balance.map(|b| b.spendable).unwrap_or(0);
-        let total = balance.map(|b| b.total).unwrap_or(0);
-        let immature = balance.map(|b| b.immature).unwrap_or(0);
+    fn apply_data_dir(&mut self) {
+        let trimmed = self.data_dir_input.trim();
+        if trimmed.is_empty() {
+            self.set_status("Data folder cannot be empty", true);
+            return;
+        }
+        let new_dir = PathBuf::from(trimmed);
+        if new_dir == self.data_dir {
+            self.set_status(format!("Data folder unchanged: {}", self.data_dir.display()), false);
+            return;
+        }
+        if !new_dir.exists()
+            && let Err(error) = std::fs::create_dir_all(&new_dir)
+        {
+            self.set_status(format!("Failed to create data folder: {error}"), true);
+            return;
+        }
+        self.stop_node();
+        self.runtime = None;
+        self.runtime_error = None;
+        self.secret_key = None;
+        self.public_key_hex.clear();
+        self.address_qr = None;
+        self.key_state = KeyState::None;
+        self.unlocked = false;
+        self.observed_height = 0;
+        self.chain_dirty = false;
+        self.logs.clear();
+        self.send_error = None;
+        self.send_status = None;
+        self.data_dir = new_dir;
+        self.data_dir_input = self.data_dir.display().to_string();
+        self.log(format!("data folder set to {}", self.data_dir.display()));
+        self.auto_detect_keystore();
+    }
 
+    fn on_network_changed(&mut self) {
+        self.stop_node();
+        self.runtime = None;
+        self.runtime_error = None;
+        self.observed_height = 0;
+        self.chain_dirty = false;
+        self.last_chain_refresh = None;
+        self.send_error = None;
+        self.send_status = None;
+        self.logs.clear();
+        let label = network_title(self.network);
+        self.log(format!("network switched to {label}; resetting local runtime"));
+        self.set_status(format!("Network switched to {label}"), false);
+        if self.unlocked {
+            let _ = self.ensure_runtime();
+        }
+    }
+
+    // --- runtime helpers ---
+
+    fn ensure_runtime(&mut self) -> Option<Arc<Mutex<NodeRuntime>>> {
+        if let Some(runtime) = &self.runtime {
+            return Some(runtime.clone());
+        }
+        match NodeRuntime::start_network(&self.data_dir, self.network, now_secs()) {
+            Ok(runtime) => {
+                let arc = Arc::new(Mutex::new(runtime));
+                self.runtime = Some(arc.clone());
+                self.runtime_error = None;
+                let height = self.height();
+                self.log(format!(
+                    "loaded {} chain: height={} data_folder={}",
+                    network_title(self.network),
+                    height,
+                    self.data_dir.display()
+                ));
+                Some(arc)
+            }
+            Err(error) => {
+                let message = format!("{error:?}");
+                self.runtime_error = Some(message.clone());
+                self.log(format!("runtime load error: {message}"));
+                self.set_status(format!("Failed to load chain data: {message}"), true);
+                None
+            }
+        }
+    }
+
+    fn refresh_runtime_from_disk(&mut self) {
+        match NodeRuntime::start_network(&self.data_dir, self.network, now_secs()) {
+            Ok(runtime) => {
+                self.runtime = Some(Arc::new(Mutex::new(runtime)));
+                self.runtime_error = None;
+                self.last_chain_refresh = Some(Instant::now());
+                self.chain_dirty = false;
+            }
+            Err(error) => {
+                self.runtime_error = Some(format!("{error:?}"));
+            }
+        }
+    }
+
+    fn height(&self) -> u64 {
+        self.runtime
+            .as_ref()
+            .and_then(|rt| rt.lock().ok())
+            .map(|rt| rt.height())
+            .unwrap_or(0)
+    }
+
+    fn balances(&self) -> Option<orvex_node::utxo::Balance> {
+        let secret = self.secret_key?;
+        let public_key = public_key_from_secret(secret).ok()?;
+        self.runtime
+            .as_ref()
+            .and_then(|rt| rt.lock().ok())
+            .map(|rt| rt.balance_for_pubkey(&public_key))
+    }
+
+    // --- actions ---
+
+    fn copy_address(&mut self, ui: &egui::Ui) {
+        copy_to_clipboard(ui, &self.public_key_hex);
+        self.address_copied_at = Some(Instant::now());
+        self.log("address copied to clipboard");
+        self.set_status("Address copied to clipboard", false);
+    }
+
+    fn copy_mnemonic(&mut self, ui: &egui::Ui) {
+        if let Some(mnemonic) = &self.draft_mnemonic {
+            let phrase = mnemonic.clone();
+            copy_to_clipboard(ui, &phrase);
+            self.mnemonic_copied_at = Some(Instant::now());
+            self.set_status("12-word recovery phrase copied to clipboard", false);
+        }
+    }
+
+    fn copy_txid(&mut self, ui: &egui::Ui) {
+        if let Some(status) = &self.send_status {
+            let txid = status.txid.clone();
+            copy_to_clipboard(ui, &txid);
+            self.txid_copied_at = Some(Instant::now());
+            self.log("txid copied to clipboard");
+            self.set_status("TXID copied to clipboard", false);
+        }
+    }
+
+    fn paste_recipient(&mut self) {
+        match paste_from_clipboard() {
+            Ok(text) => {
+                let trimmed = text.trim().to_owned();
+                if trimmed.is_empty() {
+                    self.send_error = Some("Clipboard is empty".to_owned());
+                } else {
+                    self.send_recipient = trimmed;
+                    self.send_error = None;
+                    self.set_status("Pasted recipient from clipboard", false);
+                }
+            }
+            Err(error) => {
+                self.send_error = Some(error.clone());
+                self.set_status(error, true);
+            }
+        }
+    }
+
+    fn apply_percent(&mut self, percent: u64) {
+        let spendable = self.balances().map(|b| b.spendable).unwrap_or(0);
+        let amount = (spendable as u128 * percent as u128 / 100) as u64;
+        self.send_amount_orvx = format_sats(amount);
+    }
+
+    fn apply_max(&mut self) {
+        let spendable = self.balances().map(|b| b.spendable).unwrap_or(0);
+        let fee = parse_orvx_to_sats(&self.send_fee_orvx).unwrap_or(0);
+        let amount = spendable.saturating_sub(fee);
+        self.send_amount_orvx = format_sats(amount);
+    }
+
+    fn submit_send(&mut self) {
+        let Some(secret) = self.secret_key else {
+            self.send_error = Some("No wallet key loaded".to_owned());
+            return;
+        };
+        let recipient = match decode_hex_pubkey(self.send_recipient.trim()) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.send_error = Some(format!("Invalid recipient: {error}"));
+                return;
+            }
+        };
+        let amount = match parse_orvx_to_sats(&self.send_amount_orvx) {
+            Ok(value) => value,
+            Err(error) => {
+                self.send_error = Some(format!("Invalid amount: {error}"));
+                return;
+            }
+        };
+        if amount == 0 {
+            self.send_error = Some("Amount must be greater than zero".to_owned());
+            return;
+        }
+        let fee = match parse_orvx_to_sats(&self.send_fee_orvx) {
+            Ok(value) => value,
+            Err(error) => {
+                self.send_error = Some(format!("Invalid fee: {error}"));
+                return;
+            }
+        };
+
+        let Some(rt) = self.ensure_runtime() else {
+            self.send_error = Some("Chain runtime not available".to_owned());
+            return;
+        };
+        let mut lock = match rt.lock() {
+            Ok(lock) => lock,
+            Err(error) => {
+                self.send_error = Some(format!("Runtime lock error: {error}"));
+                return;
+            }
+        };
+        match lock.build_signed_transaction(secret, &recipient, amount, fee) {
+            Ok(transaction) => {
+                let txid = match transaction.txid() {
+                    Ok(hash) => encode_hex(hash.as_bytes()),
+                    Err(_) => "unknown".to_owned(),
+                };
+                match lock.submit_transaction(transaction) {
+                    Ok(_fee) => {
+                        self.send_status = Some(SendStatus { txid: txid.clone(), fee });
+                        self.send_error = None;
+                        self.txid_copied_at = None;
+                        self.set_status("Transaction submitted to mempool", false);
+                        self.log(format!("submitted tx {txid} fee={fee} satoshis"));
+                    }
+                    Err(error) => {
+                        let message = format!("Submit failed: {error:?}");
+                        self.send_error = Some(message.clone());
+                        self.set_status(message.clone(), true);
+                        self.log(message);
+                    }
+                }
+            }
+            Err(error) => {
+                let message = format!("Sign failed: {error:?}");
+                self.send_error = Some(message.clone());
+                self.set_status(message.clone(), true);
+                self.log(message);
+            }
+        }
+    }
+
+    fn start_node(&mut self) {
+        if self.node_running {
+            return;
+        }
+        let Some(_rt) = self.ensure_runtime() else {
+            self.set_status("Chain runtime not available", true);
+            return;
+        };
+        if self.mine_to.trim().is_empty() {
+            self.mine_to = self.public_key_hex.clone();
+        }
+        let mine_to_hex = self.mine_to.trim();
+        let mine_to = if mine_to_hex.is_empty() {
+            None
+        } else {
+            match decode_hex_pubkey(mine_to_hex) {
+                Ok(bytes) => Some(bytes),
+                Err(error) => {
+                    let message = format!("Invalid mine-to address: {error}");
+                    self.set_status(message.clone(), true);
+                    self.log(message);
+                    return;
+                }
+            }
+        };
+        let connect: Vec<SocketAddr> = if self.connect_peer.trim().is_empty() {
+            Vec::new()
+        } else {
+            match self.connect_peer.trim().parse() {
+                Ok(addr) => vec![addr],
+                Err(_) => {
+                    let message = "Invalid peer address (expected host:port)".to_owned();
+                    self.set_status(message.clone(), true);
+                    self.log(message);
+                    return;
+                }
+            }
+        };
+
+        let max_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let threads = self.threads.clamp(1, max_cores.max(1));
+        let network = self.network;
+        let data_dir = self.data_dir.clone();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_worker = shutdown.clone();
+        let (tx, rx): (Sender<NodeEvent>, Receiver<NodeEvent>) = mpsc::channel();
+
+        let handle = thread::spawn(move || {
+            let mut config = P2pConfig::new(network, data_dir);
+            config = config.with_threads(threads);
+            if !connect.is_empty() {
+                config = config.with_connect(connect);
+            }
+            if let Some(ref pubkey) = mine_to {
+                config = config.with_mine_to(Some(pubkey.to_vec()));
+            }
+            match P2pNode::bind(&config, now_secs()) {
+                Ok(mut node) => {
+                    let _ = tx.send(NodeEvent::Log(format!(
+                        "P2P node listening on {} [{} threads]",
+                        node.local_address()
+                            .map(|a| a.to_string())
+                            .unwrap_or_else(|_| "unknown".to_owned()),
+                        node.active_threads()
+                    )));
+                    if mine_to.is_some() {
+                        let _ = tx.send(NodeEvent::Log("CPU miner started".to_owned()));
+                    }
+                    let mut last_height = node.runtime().height();
+                    let mut last_peers = node.peer_count();
+                    while !shutdown_worker.load(Ordering::Relaxed) {
+                        if let Err(error) = node.poll_once(now_secs()) {
+                            let _ = tx.send(NodeEvent::Log(format!("node error: {error:?}")));
+                            break;
+                        }
+                        let height = node.runtime().height();
+                        if height > last_height {
+                            last_height = height;
+                            let _ = tx.send(NodeEvent::Block(height));
+                        }
+                        let peers = node.peer_count();
+                        if peers != last_peers {
+                            last_peers = peers;
+                            let _ = tx.send(NodeEvent::Log(format!("connected peers: {peers}")));
+                        }
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    let _ = tx.send(NodeEvent::Log("P2P node stopped".to_owned()));
+                }
+                Err(error) => {
+                    let _ = tx.send(NodeEvent::Failed(format!("Failed to start node: {error:?}")));
+                }
+            }
+        });
+
+        self.node_shutdown = Some(shutdown);
+        self.node_thread = Some(handle);
+        self.node_rx = Some(rx);
+        self.node_running = true;
+        self.log(format!(
+            "starting {} node + miner with {threads} thread(s)",
+            network_title(self.network)
+        ));
+        self.set_status("Node + miner starting…", false);
+    }
+
+    fn stop_node(&mut self) {
+        if let Some(shutdown) = self.node_shutdown.take() {
+            shutdown.store(true, Ordering::SeqCst);
+        }
+        if let Some(handle) = self.node_thread.take() {
+            let _ = handle.join();
+        }
+        self.node_rx = None;
+        let was_running = self.node_running;
+        self.node_running = false;
+        if was_running {
+            self.log("stopped P2P node + miner");
+            self.set_status("Node + miner stopped", false);
+        }
+    }
+
+    fn drain_node_events(&mut self) {
+        let mut events = Vec::new();
+        if let Some(rx) = &self.node_rx {
+            while let Ok(event) = rx.try_recv() {
+                events.push(event);
+            }
+        }
+        for event in events {
+            match event {
+                NodeEvent::Log(line) => {
+                    if line.starts_with("node error") || line.starts_with("Failed") {
+                        self.log(line.clone());
+                        self.set_status(line, true);
+                    } else {
+                        self.log(line.clone());
+                        self.set_status(line, false);
+                    }
+                }
+                NodeEvent::Block(height) => {
+                    self.observed_height = self.observed_height.max(height);
+                    self.chain_dirty = true;
+                    let line = format!("⛏ Block #{height} mined — chain height now {height}");
+                    self.log(line.clone());
+                    self.set_status(line, false);
+                }
+                NodeEvent::Failed(message) => {
+                    self.log(message.clone());
+                    self.set_status(message, true);
+                    self.node_running = false;
+                    self.node_rx = None;
+                    if let Some(handle) = self.node_thread.take() {
+                        let _ = handle.join();
+                    }
+                    self.node_shutdown = None;
+                }
+            }
+        }
+    }
+
+    fn maybe_refresh_chain(&mut self) {
+        if !self.unlocked || !self.chain_dirty {
+            return;
+        }
+        let due = self
+            .last_chain_refresh
+            .map(|at| at.elapsed() >= Duration::from_millis(1500))
+            .unwrap_or(true);
+        if due {
+            self.refresh_runtime_from_disk();
+        }
+    }
+
+    // --- UI styling ---
+
+    fn style_ctx(ctx: &egui::Context) {
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = OBSIDIAN;
+        visuals.window_fill = OBSIDIAN;
+        visuals.extreme_bg_color = egui::Color32::from_rgb(0x08, 0x0B, 0x10);
+        visuals.faint_bg_color = GLASS_BG;
+        visuals.widgets.noninteractive.bg_fill = GLASS_BG;
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, GLASS_STROKE);
+        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT_MAIN);
+        visuals.widgets.inactive.bg_fill = GLASS_BG;
+        visuals.widgets.inactive.weak_bg_fill = GLASS_BG;
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, GLASS_STROKE);
+        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT_MAIN);
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(0x1E, 0x27, 0x36);
+        visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(0x1E, 0x27, 0x36);
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ORANGE);
+        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, WHITE);
+        visuals.widgets.active.bg_fill = ORANGE;
+        visuals.widgets.active.weak_bg_fill = ORANGE;
+        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, OBSIDIAN);
+        visuals.widgets.open.bg_fill = GLASS_BG_ALT;
+        visuals.widgets.open.weak_bg_fill = GLASS_BG_ALT;
+        visuals.selection.bg_fill = egui::Color32::from_rgba_unmultiplied(0xFF, 0x6B, 0x00, 110);
+        visuals.selection.stroke = egui::Stroke::new(1.0, ORANGE);
+        visuals.hyperlink_color = ORANGE;
+        visuals.window_stroke = egui::Stroke::new(1.0, GLASS_STROKE);
+        visuals.window_corner_radius = egui::CornerRadius::same(12);
+        ctx.set_visuals(visuals);
+        ctx.style_mut_of(egui::Theme::Dark, |style| {
+            style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+            style.spacing.button_padding = egui::vec2(12.0, 7.0);
+            style.spacing.interact_size.y = 30.0;
+        });
+    }
+
+    fn card_frame() -> egui::Frame {
         egui::Frame::new()
             .fill(GLASS_BG)
             .stroke(egui::Stroke::new(1.0, GLASS_STROKE))
             .inner_margin(egui::vec2(18.0, 16.0))
-            .corner_radius(egui::CornerRadius::same(16))
+            .corner_radius(egui::CornerRadius::same(14))
+    }
+
+    fn primary_button(text: &str) -> egui::Button<'static> {
+        egui::Button::new(
+            egui::RichText::new(text.to_owned())
+                .color(OBSIDIAN)
+                .strong(),
+        )
+        .fill(ORANGE)
+        .stroke(egui::Stroke::new(1.0, ORANGE))
+    }
+
+    fn logo(ui: &mut egui::Ui, max_width: f32) {
+        if !LOGO_BYTES.is_empty() {
+            let image = egui::Image::from_bytes("orvex-logo", LOGO_BYTES)
+                .fit_to_original_size(1.0)
+                .max_width(max_width);
+            ui.add(image);
+        }
+    }
+
+    // --- welcome / onboarding ---
+
+    fn welcome_screen(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
             .show(ui, |ui| {
-                ui.vertical(|ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(38.0);
+                    Self::logo(ui, 68.0);
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new("Welcome to ORVEX")
+                            .size(30.0)
+                            .strong()
+                            .color(WHITE),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Self-custodial desktop wallet · Mainnet · Keys stay encrypted on your device",
+                        )
+                        .size(12.5)
+                        .color(TEXT_DIM),
+                    );
+                    ui.add_space(28.0);
+
                     ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("SPENDABLE BALANCE")
-                                .size(12.0)
-                                .color(CYAN)
-                                .strong(),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if let Some(error) = &self.runtime_error {
+                        Self::card_frame()
+                            .stroke(egui::Stroke::new(1.0, ORANGE_DIM))
+                            .show(ui, |ui| {
+                                ui.set_width(350.0);
+                                ui.set_min_height(178.0);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("CREATE NEW WALLET")
+                                            .size(16.0)
+                                            .strong()
+                                            .color(ORANGE),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Generate a fresh 12-word recovery phrase and a secure secp256k1 key. Encrypted with your wallet password.",
+                                        )
+                                        .size(12.5)
+                                        .color(TEXT_MAIN),
+                                    );
+                                    ui.add_space(14.0);
+                                    if ui
+                                        .add(Self::primary_button("Create New Wallet"))
+                                        .clicked()
+                                    {
+                                        self.begin_create_wallet();
+                                    }
+                                });
+                            });
+
+                        ui.add_space(16.0);
+
+                        Self::card_frame().show(ui, |ui| {
+                            ui.set_width(350.0);
+                            ui.set_min_height(178.0);
+                            ui.vertical(|ui| {
                                 ui.label(
-                                    egui::RichText::new(format!("error: {error}"))
-                                        .size(10.0)
-                                        .color(RED),
+                                    egui::RichText::new("RESTORE WALLET")
+                                        .size(16.0)
+                                        .strong()
+                                        .color(CYAN),
                                 );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Recover an existing wallet with your 12-word recovery phrase or a 64-hex private key, then set a new password.",
+                                    )
+                                    .size(12.5)
+                                    .color(TEXT_MAIN),
+                                );
+                                ui.add_space(14.0);
+                                if ui.button("Restore Wallet").clicked() {
+                                    self.begin_restore_wallet();
+                                }
+                            });
+                        });
+                    });
+
+                    ui.add_space(24.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Zero telemetry · Zero backdoors · Consensus rules are never modified",
+                        )
+                        .size(11.0)
+                        .color(TEXT_DIM),
+                    );
+                    ui.add_space(16.0);
+                });
+            });
+    }
+
+    fn word_chip(ui: &mut egui::Ui, number: usize, word: &str) {
+        egui::Frame::new()
+            .fill(GLASS_BG_ALT)
+            .stroke(egui::Stroke::new(1.0, GLASS_STROKE))
+            .inner_margin(egui::vec2(10.0, 8.0))
+            .corner_radius(egui::CornerRadius::same(8))
+            .show(ui, |ui| {
+                ui.set_min_width(150.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{number:02}"))
+                            .monospace()
+                            .size(11.0)
+                            .color(ORANGE),
+                    );
+                    ui.label(egui::RichText::new(word).monospace().size(14.0).strong().color(WHITE));
+                });
+            });
+    }
+
+    fn create_wallet_screen(&mut self, ui: &mut egui::Ui) {
+        let mnemonic = self.draft_mnemonic.clone().unwrap_or_default();
+        let words: Vec<String> = mnemonic.split(' ').map(str::to_owned).collect();
+        let copied = recently(self.mnemonic_copied_at);
+        let mut copy_clicked = false;
+        let mut create_clicked = false;
+        let mut back_clicked = false;
+
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(26.0);
+                    Self::card_frame().show(ui, |ui| {
+                        ui.set_width(700.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new("Create New Wallet")
+                                    .size(24.0)
+                                    .strong()
+                                    .color(ORANGE),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Write down these 12 words in order and keep them offline. Anyone with this phrase can spend your ORVX.",
+                                )
+                                .size(12.0)
+                                .color(TEXT_DIM),
+                            );
+                            ui.add_space(14.0);
+
+                            for row in 0..4 {
+                                ui.columns(3, |cols| {
+                                    for (col_index, col) in cols.iter_mut().enumerate() {
+                                        let index = row * 3 + col_index;
+                                        if let Some(word) = words.get(index) {
+                                            Self::word_chip(col, index + 1, word);
+                                        }
+                                    }
+                                });
+                                ui.add_space(4.0);
+                            }
+
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Copy 12 Words").clicked() {
+                                    copy_clicked = true;
+                                }
+                                if copied {
+                                    ui.label(
+                                        egui::RichText::new("Copied!")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(EMERALD),
+                                    );
+                                }
+                                ui.label(
+                                    egui::RichText::new("Never share these words with anyone.")
+                                        .size(11.0)
+                                        .color(TEXT_DIM),
+                                );
+                            });
+
+                            ui.add_space(12.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new("Wallet Password (min 6 characters)")
+                                    .size(12.0)
+                                    .color(CYAN),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.create_password)
+                                    .password(true)
+                                    .desired_width(360.0)
+                                    .hint_text("Choose a strong password"),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new("Confirm Wallet Password")
+                                    .size(12.0)
+                                    .color(CYAN),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.create_password_confirm)
+                                    .password(true)
+                                    .desired_width(360.0)
+                                    .hint_text("Re-enter your password"),
+                            );
+
+                            if let Some(error) = &self.create_error {
+                                ui.add_space(8.0);
+                                ui.label(egui::RichText::new(error).size(12.0).color(RED));
+                            }
+
+                            ui.add_space(14.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(Self::primary_button("Create Wallet & Save Keystore"))
+                                    .clicked()
+                                {
+                                    create_clicked = true;
+                                }
+                                if ui.button("Back to Welcome").clicked() {
+                                    back_clicked = true;
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(20.0);
+                });
+            });
+
+        if copy_clicked {
+            self.copy_mnemonic(ui);
+        }
+        if create_clicked {
+            self.submit_create_wallet();
+        }
+        if back_clicked {
+            self.go_to_welcome();
+        }
+    }
+
+    fn restore_wallet_screen(&mut self, ui: &mut egui::Ui) {
+        let mut restore_clicked = false;
+        let mut back_clicked = false;
+
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(34.0);
+                    Self::card_frame().show(ui, |ui| {
+                        ui.set_width(600.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new("Restore Wallet")
+                                    .size(24.0)
+                                    .strong()
+                                    .color(ORANGE),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Restore with your 12-word recovery phrase or a 64-hex private key. A new encrypted wallet.keystore will be saved.",
+                                )
+                                .size(12.0)
+                                .color(TEXT_DIM),
+                            );
+                            ui.add_space(14.0);
+
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(
+                                    &mut self.restore_mode,
+                                    RestoreMode::Phrase,
+                                    egui::RichText::new("12-Word Phrase").strong(),
+                                );
+                                ui.selectable_value(
+                                    &mut self.restore_mode,
+                                    RestoreMode::PrivateKey,
+                                    egui::RichText::new("Private Key (64-hex)").strong(),
+                                );
+                            });
+                            ui.add_space(8.0);
+
+                            match self.restore_mode {
+                                RestoreMode::Phrase => {
+                                    ui.label(
+                                        egui::RichText::new("Recovery Phrase (12 words)")
+                                            .size(12.0)
+                                            .color(CYAN),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut self.restore_phrase)
+                                            .desired_width(560.0)
+                                            .desired_rows(3)
+                                            .hint_text("word1 word2 word3 … word12"),
+                                    );
+                                }
+                                RestoreMode::PrivateKey => {
+                                    ui.label(
+                                        egui::RichText::new("Private Key (64 hex characters)")
+                                            .size(12.0)
+                                            .color(CYAN),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.restore_private_key)
+                                            .password(true)
+                                            .desired_width(520.0)
+                                            .hint_text("64-hex private key"),
+                                    );
+                                }
+                            }
+
+                            ui.add_space(12.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new("New Wallet Password (min 6 characters)")
+                                    .size(12.0)
+                                    .color(CYAN),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.restore_password)
+                                    .password(true)
+                                    .desired_width(360.0)
+                                    .hint_text("Choose a strong password"),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new("Confirm New Wallet Password")
+                                    .size(12.0)
+                                    .color(CYAN),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.restore_password_confirm)
+                                    .password(true)
+                                    .desired_width(360.0)
+                                    .hint_text("Re-enter your password"),
+                            );
+
+                            if let Some(error) = &self.restore_error {
+                                ui.add_space(8.0);
+                                ui.label(egui::RichText::new(error).size(12.0).color(RED));
+                            }
+
+                            ui.add_space(14.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(Self::primary_button("Restore Wallet & Save Keystore"))
+                                    .clicked()
+                                {
+                                    restore_clicked = true;
+                                }
+                                if ui.button("Back to Welcome").clicked() {
+                                    back_clicked = true;
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(20.0);
+                });
+            });
+
+        if restore_clicked {
+            self.submit_restore_wallet();
+        }
+        if back_clicked {
+            self.go_to_welcome();
+        }
+    }
+
+    fn unlock_screen(&mut self, ui: &mut egui::Ui) {
+        let mut unlock_clicked = false;
+        let mut different_clicked = false;
+
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(70.0);
+                    Self::logo(ui, 72.0);
+                    ui.add_space(12.0);
+                    ui.label(
+                        egui::RichText::new("Unlock ORVEX Wallet")
+                            .size(26.0)
+                            .strong()
+                            .color(WHITE),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Encrypted keystore found in {}",
+                            self.data_dir.display()
+                        ))
+                        .size(11.0)
+                        .color(TEXT_DIM),
+                    );
+                    ui.add_space(22.0);
+                    Self::card_frame().show(ui, |ui| {
+                        ui.set_width(400.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new("Wallet Password")
+                                    .size(12.0)
+                                    .color(CYAN),
+                            );
+                            ui.add_space(4.0);
+                            let response = ui.add(
+                                egui::TextEdit::singleline(&mut self.unlock_password)
+                                    .password(true)
+                                    .desired_width(330.0)
+                                    .hint_text("Enter your wallet password"),
+                            );
+                            let enter_pressed = response.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            ui.add_space(10.0);
+                            if ui
+                                .add(
+                                    Self::primary_button("Unlock")
+                                        .min_size(egui::vec2(160.0, 34.0)),
+                                )
+                                .clicked()
+                                || enter_pressed
+                            {
+                                unlock_clicked = true;
+                            }
+                            if let Some(error) = &self.unlock_error {
+                                ui.add_space(8.0);
+                                ui.label(egui::RichText::new(error).size(12.0).color(RED));
+                            }
+                            ui.add_space(10.0);
+                            if ui
+                                .link(
+                                    egui::RichText::new("Restore or Create Different Wallet")
+                                        .size(11.0)
+                                        .color(TEXT_DIM),
+                                )
+                                .clicked()
+                            {
+                                different_clicked = true;
                             }
                         });
                     });
-                    ui.add_space(2.0);
+                    ui.add_space(20.0);
+                });
+            });
+
+        if unlock_clicked {
+            self.submit_unlock();
+        }
+        if different_clicked {
+            self.go_to_welcome();
+        }
+    }
+
+    // --- dashboard ---
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let mut apply_clicked = false;
+        let mut lock_clicked = false;
+        let previous_network = self.network;
+
+        egui::Frame::new()
+            .fill(OBSIDIAN)
+            .inner_margin(egui::vec2(14.0, 9.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    Self::logo(ui, 28.0);
+                    ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new(format_orvx(spendable))
-                            .size(32.0)
-                            .color(ORANGE)
-                            .strong(),
+                        egui::RichText::new("ORVEX")
+                            .size(17.0)
+                            .strong()
+                            .color(ORANGE),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("v{VERSION}"))
+                            .size(10.0)
+                            .color(TEXT_DIM),
                     );
                     ui.add_space(6.0);
-                    ui.columns(4, |cols| {
-                        let node_color = if self.node_running { EMERALD } else { RED };
-                        let node_text = if self.node_running { "RUNNING" } else { "STOPPED" };
+                    ui.separator();
+                    egui::ComboBox::from_id_salt("network_selector")
+                        .selected_text(
+                            egui::RichText::new(network_title(self.network)).color(CYAN).strong(),
+                        )
+                        .width(92.0)
+                        .show_ui(ui, |ui| {
+                            for network in [NetworkId::Mainnet, NetworkId::Testnet, NetworkId::Regtest] {
+                                ui.selectable_value(
+                                    &mut self.network,
+                                    network,
+                                    network_title(network),
+                                );
+                            }
+                        });
 
-                        cols[0].group(|ui| {
-                            ui.set_min_width(0.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(egui::RichText::new("Immature").size(10.0).weak());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Live node status badge
+                        let (badge_color, badge_text) = if self.node_running {
+                            (EMERALD, "NODE RUNNING")
+                        } else {
+                            (RED, "NODE STOPPED")
+                        };
+                        egui::Frame::new()
+                            .fill(GLASS_BG)
+                            .stroke(egui::Stroke::new(1.0, badge_color))
+                            .inner_margin(egui::vec2(9.0, 4.0))
+                            .corner_radius(egui::CornerRadius::same(12))
+                            .show(ui, |ui| {
                                 ui.label(
-                                    egui::RichText::new(format_orvx(immature))
-                                        .size(14.0)
-                                        .color(CYAN),
+                                    egui::RichText::new(format!("● {badge_text}"))
+                                        .size(10.0)
+                                        .strong()
+                                        .color(badge_color),
                                 );
                             });
-                        });
-                        cols[1].group(|ui| {
-                            ui.set_min_width(0.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(egui::RichText::new("Total ORVX").size(10.0).weak());
-                                ui.label(
-                                    egui::RichText::new(format_orvx(total))
-                                        .size(14.0)
-                                        .color(CYAN),
-                                );
-                            });
-                        });
-                        cols[2].group(|ui| {
-                            ui.set_min_width(0.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(egui::RichText::new("Height").size(10.0).weak());
-                                ui.label(
-                                    egui::RichText::new(height.to_string())
-                                        .size(14.0)
-                                        .color(CYAN),
-                                );
-                            });
-                        });
-                        cols[3].group(|ui| {
-                            ui.set_min_width(0.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(egui::RichText::new("Node").size(10.0).weak());
-                                ui.label(
-                                    egui::RichText::new(node_text)
-                                        .size(12.0)
-                                        .color(node_color)
-                                        .strong(),
-                                );
-                            });
-                        });
+
+                        ui.add_space(4.0);
+                        if ui.button("Lock Wallet").clicked() {
+                            lock_clicked = true;
+                        }
+                        ui.add_space(4.0);
+
+                        if ui.button("Apply").clicked() {
+                            apply_clicked = true;
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.data_dir_input)
+                                .desired_width(150.0)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text("./mainnet-data"),
+                        );
+                        ui.label(
+                            egui::RichText::new("Data Folder")
+                                .size(10.0)
+                                .color(TEXT_DIM),
+                        );
                     });
                 });
             });
+
+        if self.network != previous_network {
+            self.on_network_changed();
+        }
+        if apply_clicked {
+            self.apply_data_dir();
+        }
+        if lock_clicked {
+            self.lock_wallet();
+        }
+    }
+
+    fn hero_balance_card(&mut self, ui: &mut egui::Ui) {
+        let balance = self.balances();
+        let spendable = balance.map(|b| b.spendable).unwrap_or(0);
+        let total = balance.map(|b| b.total).unwrap_or(0);
+        let immature = balance.map(|b| b.immature).unwrap_or(0);
+        let height = self.height().max(self.observed_height);
+        let (node_color, node_text) = if self.node_running {
+            (EMERALD, "RUNNING")
+        } else {
+            (RED, "STOPPED")
+        };
+        let runtime_error = self.runtime_error.clone();
+
+        Self::card_frame().show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("SPENDABLE BALANCE")
+                            .size(11.5)
+                            .color(CYAN)
+                            .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(error) = &runtime_error {
+                            ui.label(
+                                egui::RichText::new(format!("runtime error: {error}"))
+                                    .size(10.0)
+                                    .color(RED),
+                            );
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(format_orvx(spendable))
+                        .size(34.0)
+                        .color(ORANGE)
+                        .strong(),
+                );
+                ui.add_space(8.0);
+                ui.columns(4, |cols| {
+                    stat_card(&mut cols[0], "Immature", &format_orvx(immature), CYAN);
+                    stat_card(&mut cols[1], "Total ORVX", &format_orvx(total), CYAN);
+                    stat_card(&mut cols[2], "Block Height", &height.to_string(), WHITE);
+                    stat_card(&mut cols[3], "Node Status", node_text, node_color);
+                });
+            });
+        });
     }
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         egui::Frame::new()
             .fill(OBSIDIAN)
-            .inner_margin(egui::vec2(4.0, 4.0))
+            .inner_margin(egui::vec2(2.0, 4.0))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(
@@ -479,683 +1612,613 @@ impl OrvexWalletApp {
             });
     }
 
-    fn overview_receive_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            // Left card: Wallet actions
-            egui::Frame::new()
-                .fill(GLASS_BG)
-                .stroke(egui::Stroke::new(1.0, GLASS_STROKE))
-                .inner_margin(egui::vec2(14.0, 14.0))
-                .corner_radius(egui::CornerRadius::same(12))
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new("Wallet").size(14.0).color(ORANGE).strong(),
-                        );
-                        ui.add_space(6.0);
-                        // --- Top: Unlock Keystore (if wallet.keystore exists on disk) ---
-                        if self.keystore_path().exists() {
-                            ui.label(
-                                egui::RichText::new("Unlock Keystore").size(11.0).weak().color(CYAN),
-                            );
-                            ui.text_edit_singleline(&mut self.wallet_password);
-                            ui.add_space(2.0);
-                            if ui.button("Unlock Keystore").clicked() {
-                                self.load_keystore();
-                            }
-                            if self.unlock_pending {
-                                ui.label(
-                                    egui::RichText::new("Keystore detected — enter password above")
-                                        .size(10.0)
-                                        .weak(),
-                                );
-                            }
-                            ui.separator();
-                            ui.add_space(6.0);
-                        }
-
-                        // --- Always visible: Import Private Key ---
-                        ui.label(
-                            egui::RichText::new("Import Private Key (64-hex)")
-                                .size(11.0)
-                                .weak()
-                                .color(CYAN),
-                        );
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.secret_input)
-                                    .password(true)
-                                    .desired_width(220.0),
-                            );
-                            if ui.button("Import Private Key").clicked() {
-                                self.import_key();
-                            }
-                        });
-                        ui.add_space(6.0);
-
-                        // --- Always visible: Generate New Wallet ---
-                        if ui.button("Generate New Wallet").clicked() {
-                            self.generate_key();
-                        }
-
-                        // --- Once a key is active in memory: Save / Lock ---
-                        if self.key_state == KeyState::Generated || self.key_state == KeyState::Imported {
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new("Save Encrypted Keystore").size(11.0).weak().color(CYAN),
-                            );
-                            ui.text_edit_singleline(&mut self.wallet_password);
-                            ui.add_space(2.0);
-                            ui.horizontal(|ui| {
-                                if ui.button("Save Keystore").clicked() {
-                                    self.save_keystore();
-                                }
-                                if ui.button("Lock / Clear Key").clicked() {
-                                    self.lock_wallet();
-                                }
-                            });
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new("Key loaded in memory").color(CYAN),
-                            );
-                        }
-
-                        // --- Pending backup banner ---
-                        if let Some(pending) = self.pending_backup_secret.clone() {
-                            ui.add_space(8.0);
-                                egui::Frame::new()
-                                    .fill(egui::Color32::from_rgb(0x2A, 0x1A, 0x00))
-                                    .stroke(egui::Stroke::new(1.0, ORANGE))
-                                    .inner_margin(egui::vec2(10.0, 8.0))
-                                    .corner_radius(egui::CornerRadius::same(8))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            egui::RichText::new("⚠ Back up your secret key now")
-                                                .color(ORANGE)
-                                                .strong(),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(pending.clone())
-                                                .size(10.0)
-                                                .monospace(),
-                                        );
-                                        ui.horizontal(|ui| {
-                                            if ui.button("Copy Secret Key").clicked() {
-                                                ui.output_mut(|o| o.commands.push(egui::OutputCommand::CopyText(pending.clone())));
-                                                self.log("secret key copied to clipboard".to_owned());
-                                            }
-                                            if ui.button("Hide & Clear Backup").clicked() {
-                                                self.pending_backup_secret = None;
-                                            }
-                                        });
-                                    });
-                            }
-                    });
-                });
-            ui.add_space(14.0);
-            // Right card: Address + QR
-            egui::Frame::new()
-                .fill(GLASS_BG)
-                .stroke(egui::Stroke::new(1.0, GLASS_STROKE))
-                .inner_margin(egui::vec2(14.0, 14.0))
-                .corner_radius(egui::CornerRadius::same(12))
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new("Receive Address").size(14.0).color(ORANGE).strong(),
-                        );
-                        ui.add_space(6.0);
-                        if self.public_key_hex.is_empty() {
-                            ui.label("Generate or unlock a key to show address.");
-                        } else {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.public_key_hex)
-                                    .desired_width(260.0)
-                                    .interactive(false),
-                            );
-                            ui.add_space(4.0);
-                            if ui.button("Copy Address").clicked() {
-                                ui.output_mut(|o| o.commands.push(egui::OutputCommand::CopyText(self.public_key_hex.clone())));
-                                self.copy_tooltip = Some(std::time::Instant::now());
-                                self.log("address copied to clipboard".to_owned());
-                            }
-                            ui.add_space(8.0);
-                            self.render_qr(ui);
-                        }
-                    });
-                });
-        });
-    }
-
-    fn send_panel(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::new()
-            .fill(GLASS_BG)
-            .stroke(egui::Stroke::new(1.0, GLASS_STROKE))
-            .inner_margin(egui::vec2(14.0, 14.0))
-            .corner_radius(egui::CornerRadius::same(12))
-            .show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        egui::RichText::new("Send ORVX").size(14.0).color(ORANGE).strong(),
-                    );
-                    ui.add_space(6.0);
-
-                    if !self.unlocked {
-                        ui.label("Unlock your wallet to send ORVX.");
-                        return;
-                    }
-                    if self.secret_key.is_none() {
-                        ui.label("No key loaded. Generate or import a key.");
-                        return;
-                    }
-
-                    ui.label("Recipient (66-hex public key):");
-                    ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.send_recipient)
-                                .desired_width(260.0),
-                        );
-                        if ui.button("Paste").clicked() {
-                            let _clipboard = ui.ctx().input(|i| i.clone());
-                        }
-                    });
-                    ui.add_space(6.0);
-
-                    ui.label("Amount (ORVX):");
-                    ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.send_amount_orvx)
-                                .desired_width(120.0),
-                        );
-                        let spendable = self.balances().map(|b| b.spendable).unwrap_or(0);
-                        let max_orvx = spendable as f64 / COIN as f64;
-                        if ui.button("25%").clicked() {
-                            self.send_amount_orvx =
-                                format!("{:.8}", max_orvx * 0.25);
-                        }
-                        if ui.button("50%").clicked() {
-                            self.send_amount_orvx =
-                                format!("{:.8}", max_orvx * 0.50);
-                        }
-                        if ui.button("MAX").clicked() {
-                            self.send_amount_orvx = format!("{:.8}", max_orvx);
-                        }
-                    });
-                    ui.add_space(6.0);
-
-                    ui.label("Fee (ORVX):");
-                    ui.add_space(2.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.send_fee_orvx).desired_width(120.0),
-                    );
-                    ui.add_space(6.0);
-
-                    // Preview
-                    if let Ok(amount) = self.send_amount_orvx.trim().parse::<f64>() {
-                        if let Ok(fee) = self.send_fee_orvx.trim().parse::<f64>() {
-                            let total = amount + fee;
-                            let spendable =
-                                self.balances().map(|b| b.spendable).unwrap_or(0) as f64
-                                    / COIN as f64;
-                            let remaining = spendable - total;
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Total deducted: {:.8} ORVX  |  Remaining spendable: {:.8} ORVX",
-                                    total, remaining
-                                ))
-                                .size(11.0)
-                                .color(CYAN),
-                            );
-                        }
-                    }
-                    ui.add_space(6.0);
-
-                    if let Some(err) = &self.send_error {
-                        ui.label(
-                            egui::RichText::new(err).size(11.0).color(RED),
-                        );
-                        ui.add_space(4.0);
-                    }
-                    if let Some(status) = &self.send_status {
-                        ui.label(
-                            egui::RichText::new(format!("Sent: {}", status.txid))
-                                .size(11.0)
-                                .color(EMERALD),
-                        );
-                        ui.add_space(4.0);
-                        if ui.button("Copy TXID").clicked() {
-                            ui.output_mut(|o| o.commands.push(egui::OutputCommand::CopyText(status.txid.clone())));
-                            self.log("txid copied to clipboard".to_owned());
-                        }
-                    }
-
-                    ui.add_space(6.0);
-                    if ui.button("Send ORVX").clicked() {
-                        self.submit_send();
-                    }
-                });
-            });
-    }
-
-    fn node_miner_panel(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::new()
-            .fill(GLASS_BG)
-            .stroke(egui::Stroke::new(1.0, GLASS_STROKE))
-            .inner_margin(egui::vec2(14.0, 14.0))
-            .corner_radius(egui::CornerRadius::same(12))
-            .show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        egui::RichText::new("Node & Miner").size(14.0).color(ORANGE).strong(),
-                    );
-                    ui.add_space(6.0);
-
-                    ui.label("Mine to (66-hex public key):");
-                    ui.add_space(2.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.mine_to).desired_width(300.0),
-                    );
-                    if self.mine_to.is_empty() && !self.public_key_hex.is_empty() {
-                        if ui.button("Auto-fill with my address").clicked() {
-                            self.mine_to = self.public_key_hex.clone();
-                        }
-                    }
-                    ui.add_space(6.0);
-
-                    ui.label("CPU Threads:");
-                    ui.add_space(2.0);
-                    let max_cores = std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4);
-                    ui.add(
-                        egui::Slider::new(&mut self.threads, 1..=max_cores).text("threads"),
-                    );
-                    ui.add_space(6.0);
-
-                    ui.label("Connect peer (host:port):");
-                    ui.add_space(2.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.connect_peer)
-                            .desired_width(200.0),
-                    );
-                    ui.add_space(6.0);
-
-                    ui.horizontal(|ui| {
-                        let start_enabled = !self.node_running;
-                        if ui
-                            .add_enabled(
-                                start_enabled,
-                                egui::Button::new("Start Node & Miner"),
-                            )
-                            .clicked()
-                        {
-                            self.start_node();
-                        }
-                        if ui.add_enabled(self.node_running, egui::Button::new("Stop")).clicked()
-                        {
-                            self.stop_node();
-                        }
-                    });
-                    ui.add_space(8.0);
-
-                    ui.label("Live Log:");
-                    egui::ScrollArea::vertical()
-                        .max_height(200.0)
-                        .show(ui, |ui| {
-                            for line in &self.logs {
-                                ui.label(
-                                    egui::RichText::new(line)
-                                        .monospace()
-                                        .small()
-                                        .color(CYAN),
-                                );
-                            }
-                        });
-                });
-            });
-    }
-
-    fn height(&self) -> u64 {
-        self.runtime
-            .as_ref()
-            .and_then(|rt| rt.lock().ok())
-            .map(|rt| rt.height())
-            .unwrap_or(0)
-    }
-
-    fn tip_hash(&self) -> Option<orvex_primitives::Hash256> {
-        self.runtime
-            .as_ref()
-            .and_then(|rt| rt.lock().ok())
-            .and_then(|rt| rt.headers().header_at(rt.height()).map(|h| h.hash()))
-    }
-
-    fn balances(&self) -> Option<orvex_node::utxo::Balance> {
-        let secret = self.secret_key?;
-        let public_key = public_key_from_secret(secret).ok()?;
-        self.runtime
-            .as_ref()
-            .and_then(|rt| rt.lock().ok())
-            .map(|rt| rt.balance_for_pubkey(&public_key))
-    }
-
     fn render_qr(&self, ui: &mut egui::Ui) {
-        let qr = match &self.address_qr {
-            Some(q) => q,
-            None => {
-                ui.label("Generate or unlock a key to show QR code.");
-                return;
-            }
+        let Some(qr) = &self.address_qr else {
+            ui.label(
+                egui::RichText::new("QR code unavailable")
+                    .size(11.0)
+                    .color(TEXT_DIM),
+            );
+            return;
         };
-        let rect = ui.allocate_response(
+        // 184x184 solid white card; QR modules are painted in crisp black and
+        // no text is painted inside this rectangle.
+        let (rect, _response) = ui.allocate_exact_size(
             egui::vec2(QR_CARD_SIZE, QR_CARD_SIZE),
             egui::Sense::hover(),
-        ).rect;
-        let painter = ui.painter();
-        // Solid white rounded card behind the QR modules.
-        painter.rect_filled(rect, 10.0, WHITE);
-        let module = (QR_CARD_SIZE - 2.0 * QR_PADDING) / qr.width() as f32;
-        for y in 0..qr.width() {
-            for x in 0..qr.width() {
+        );
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, WHITE);
+        let width = qr.width();
+        let module = (QR_CARD_SIZE - 2.0 * QR_PADDING) / width as f32;
+        for y in 0..width {
+            for x in 0..width {
                 if qr[(x, y)] == qr_code::Color::Dark {
-                    let cell = egui::Rect::from_min_size(
-                        rect.min
-                            + egui::vec2(
-                                QR_PADDING + x as f32 * module,
-                                QR_PADDING + y as f32 * module,
-                            ),
-                        egui::vec2(module, module),
-                    );
+                    let min = rect.min
+                        + egui::vec2(
+                            QR_PADDING + x as f32 * module,
+                            QR_PADDING + y as f32 * module,
+                        );
+                    let cell = egui::Rect::from_min_size(min, egui::vec2(module, module));
                     painter.rect_filled(cell, 0.0, BLACK);
                 }
             }
         }
     }
 
-    fn generate_key(&mut self) {
-        let mut rng = OsRng;
-        let mut secret = [0u8; 32];
-        rng.try_fill_bytes(&mut secret).unwrap();
-        if secret.iter().all(|&b| b == 0) {
-            self.status = "key generation failed: invalid secret key".to_owned();
-            self.log("key generation failed: invalid secret key".to_owned());
-            return;
-        }
-        match public_key_from_secret(secret) {
-            Ok(public_key) => {
-                self.secret_key = Some(secret);
-                self.public_key_hex = encode_hex(&public_key);
-                self.address_qr = qr_code::QrCode::new(&self.public_key_hex).ok();
-                self.key_state = KeyState::Generated;
-                self.pending_backup_secret = Some(encode_hex(&secret));
-                // Never leave the private key visible after generation.
-                self.secret_input.clear();
-                if self.mine_to.trim().is_empty() {
-                    self.mine_to = self.public_key_hex.clone();
-                }
-                let _ = self.ensure_runtime();
-                self.status = "Key pair generated — back up your secret key".to_owned();
-                self.log("generated new key pair via OsRng".to_owned());
-            }
-            Err(error) => {
-                self.status = format!("key generation failed: {error:?}");
-                self.log(format!("key generation failed: {error:?}"));
-            }
-        }
-    }
+    fn overview_receive_panel(&mut self, ui: &mut egui::Ui) {
+        let mut copy_clicked = false;
+        let address = self.public_key_hex.clone();
+        let copied = recently(self.address_copied_at);
+        let network = network_title(self.network);
+        let keystore_display = self.keystore_path().display().to_string();
 
-    fn import_key(&mut self) {
-        let hex = self.secret_input.trim();
-        match decode_hex_secret(hex) {
-            Ok(secret) => match public_key_from_secret(secret) {
-                Ok(public_key) => {
-                    self.secret_key = Some(secret);
-                    self.public_key_hex = encode_hex(&public_key);
-                    self.address_qr = qr_code::QrCode::new(&self.public_key_hex).ok();
-                    self.key_state = KeyState::Imported;
-                    // Never leave the private key visible after import.
-                    self.secret_input.clear();
-                    if self.mine_to.trim().is_empty() {
-                        self.mine_to = self.public_key_hex.clone();
-                    }
-                    let _ = self.ensure_runtime();
-                    self.status = "Private key imported".to_owned();
-                    self.log("imported private key".to_owned());
-                }
-                Err(error) => {
-                    self.status = format!("invalid private key: {error:?}");
-                    self.log(format!("invalid private key: {error:?}"));
-                }
-            },
-            Err(error) => {
-                self.status = format!("invalid hex: {error}");
-                self.log(format!("invalid hex: {error}"));
-            }
-        }
-    }
-
-    fn clear_key(&mut self) {
-        self.secret_key = None;
-        self.public_key_hex.clear();
-        self.address_qr = None;
-        self.key_state = KeyState::None;
-        self.secret_input.clear();
-        self.pending_backup_secret = None;
-        self.status = "Key cleared".to_owned();
-        self.log("cleared wallet key".to_owned());
-    }
-
-    fn log(&mut self, message: impl Into<String>) {
-        let line = message.into();
-        if self.logs.len() >= self.max_logs {
-            self.logs.pop_front();
-        }
-        self.logs.push_back(line);
-    }
-
-    fn set_runtime_error(&mut self, error: impl Into<String>) {
-        self.runtime_error = Some(error.into());
-        self.log(format!("runtime error: {}", self.runtime_error.as_ref().unwrap()));
-    }
-
-    fn ensure_runtime(&mut self) -> Option<Arc<Mutex<NodeRuntime>>> {
-        if self.runtime.is_some() {
-            return self.runtime.clone();
-        }
-        match NodeRuntime::start_network(&self.data_dir, self.network, now_secs()) {
-            Ok(rt) => {
-                let arc = Arc::new(Mutex::new(rt));
-                self.runtime = Some(arc.clone());
-                self.log(format!(
-                    "loaded chain: {} height={} data_dir={}",
-                    network_label(self.network),
-                    self.height(),
-                    self.data_dir.display()
-                ));
-                Some(arc)
-            }
-            Err(error) => {
-                self.set_runtime_error(format!("{error:?}"));
-                None
-            }
-        }
-    }
-
-    fn submit_send(&mut self) {
-        let Some(secret) = self.secret_key else {
-            self.send_error = Some("No wallet key loaded".to_owned());
-            return;
-        };
-        let recipient_hex = self.send_recipient.trim();
-        let recipient = match decode_hex_pubkey(recipient_hex) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                self.send_error = Some(format!("invalid recipient: {error}"));
-                return;
-            }
-        };
-        let amount_orvx: f64 = match self.send_amount_orvx.trim().parse() {
-            Ok(v) => v,
-            Err(_) => {
-                self.send_error = Some("Invalid amount".to_owned());
-                return;
-            }
-        };
-        let fee_orvx: f64 = match self.send_fee_orvx.trim().parse() {
-            Ok(v) => v,
-            Err(_) => {
-                self.send_error = Some("Invalid fee".to_owned());
-                return;
-            }
-        };
-        if amount_orvx <= 0.0 {
-            self.send_error = Some("Amount must be positive".to_owned());
-            return;
-        }
-
-        let amount = (amount_orvx * COIN as f64) as u64;
-        let fee = (fee_orvx * COIN as f64) as u64;
-
-        let Some(rt) = self.ensure_runtime() else {
-            self.send_error = Some("Chain runtime not available".to_owned());
-            return;
-        };
-        let mut lock = match rt.lock() {
-            Ok(l) => l,
-            Err(error) => {
-                self.send_error = Some(format!("runtime lock error: {error}"));
-                return;
-            }
-        };
-        match lock.build_signed_transaction(secret, &recipient, amount, fee) {
-            Ok(transaction) => {
-                let txid = match transaction.txid() {
-                    Ok(h) => encode_hex(h.as_bytes()),
-                    Err(_) => "unknown".to_owned(),
-                };
-                match lock.submit_transaction(transaction) {
-                    Ok(_fee) => {
-                        self.send_status = Some(SendStatus {
-                            txid: txid.clone(),
-                            fee,
+        ui.horizontal(|ui| {
+            Self::card_frame().show(ui, |ui| {
+                ui.set_width(540.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("Receive Address")
+                            .size(15.0)
+                            .strong()
+                            .color(ORANGE),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Your 66-hex compressed public key (shared publicly to receive ORVX)",
+                        )
+                        .size(11.0)
+                        .color(TEXT_DIM),
+                    );
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(GLASS_BG_ALT)
+                        .stroke(egui::Stroke::new(1.0, GLASS_STROKE))
+                        .inner_margin(egui::vec2(10.0, 8.0))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&address)
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(WHITE),
+                                )
+                                .wrap(),
+                            );
                         });
-                        self.send_error = None;
-                        self.status = "Transaction submitted to mempool".to_owned();
-                        self.log(format!("submitted tx {} fee={} satoshis", txid, fee));
-                    }
-                    Err(error) => {
-                        self.send_error = Some(format!("submit failed: {error:?}"));
-                        self.log(format!("submit failed: {error:?}"));
-                    }
-                }
-            }
-            Err(error) => {
-                self.send_error = Some(format!("sign failed: {error:?}"));
-                self.log(format!("sign failed: {error:?}"));
-            }
-        }
-    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(Self::primary_button("Copy Address")).clicked() {
+                            copy_clicked = true;
+                        }
+                        if copied {
+                            ui.label(
+                                egui::RichText::new("Copied!")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(EMERALD),
+                            );
+                        }
+                    });
 
-    fn start_node(&mut self) {
-        let Some(_rt) = self.ensure_runtime() else {
-            self.status = "Chain runtime not available".to_owned();
-            return;
-        };
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_clone = shutdown.clone();
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    info_row(ui, "Network", network);
+                    info_row(ui, "Key Status", if self.unlocked { "Unlocked in memory" } else { "Locked" });
+                    info_row(ui, "Keystore", &format!("{keystore_display} (encrypted)"));
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Only share your public address. Never share your 12-word recovery phrase or private key with anyone.",
+                        )
+                        .size(10.5)
+                        .color(TEXT_DIM),
+                    );
+                });
+            });
 
-        let mine_to_hex = self.mine_to.trim();
-        let mine_to = if mine_to_hex.is_empty() {
-            None
-        } else {
-            match decode_hex_pubkey(mine_to_hex) {
-                Ok(bytes) => Some(bytes),
-                Err(error) => {
-                    self.status = format!("invalid mine-to address: {error}");
-                    self.log(format!("invalid mine-to address: {error}"));
-                    return;
-                }
-            }
-        };
+            ui.add_space(12.0);
 
-        let connect: Vec<SocketAddr> = if self.connect_peer.trim().is_empty() {
-            Vec::new()
-        } else {
-            match self.connect_peer.trim().parse() {
-                Ok(addr) => vec![addr],
-                Err(_) => {
-                    self.status = "Invalid connect peer address".to_owned();
-                    return;
-                }
-            }
-        };
-
-        let network = self.network;
-        let data_dir = self.data_dir.clone();
-        let threads = self.threads;
-
-        let handle = thread::spawn(move || {
-            let mut config = P2pConfig::new(network, data_dir);
-            config = config.with_threads(threads);
-            if !connect.is_empty() {
-                config = config.with_connect(connect);
-            }
-            if let Some(ref script) = mine_to {
-                config = config.with_mine_to(Some(script.to_vec()));
-            }
-
-            let result = run_p2p_node_with_shutdown(config, &shutdown_clone);
-            if let Err(error) = result {
-                eprintln!("p2p node error: {error:?}");
-            }
+            Self::card_frame().show(ui, |ui| {
+                ui.set_width(220.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new("Scan to Receive")
+                            .size(13.0)
+                            .strong()
+                            .color(ORANGE),
+                    );
+                    ui.add_space(10.0);
+                    self.render_qr(ui);
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new("ORVEX public address")
+                            .size(10.0)
+                            .color(TEXT_DIM),
+                    );
+                });
+            });
         });
 
-        self.node_shutdown = Some(shutdown);
-        self.node_thread = Some(handle);
-        self.node_running = true;
-        self.status = "Node + miner started".to_owned();
-        self.log("started P2P node + miner".to_owned());
-        self.refresh_chain_status();
+        if copy_clicked {
+            self.copy_address(ui);
+        }
     }
 
-    fn stop_node(&mut self) {
-        if let Some(shutdown) = self.node_shutdown.take() {
-            shutdown.store(true, Ordering::SeqCst);
+    fn send_panel(&mut self, ui: &mut egui::Ui) {
+        let mut paste_clicked = false;
+        let mut percent_clicked: Option<u64> = None;
+        let mut max_clicked = false;
+        let mut send_clicked = false;
+        let mut copy_txid_clicked = false;
+
+        let spendable = self.balances().map(|b| b.spendable).unwrap_or(0);
+        let txid_copied = recently(self.txid_copied_at);
+
+        Self::card_frame().show(ui, |ui| {
+            ui.set_max_width(860.0);
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new("Send ORVX")
+                        .size(16.0)
+                        .strong()
+                        .color(ORANGE),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!("Spendable: {}", format_orvx(spendable)))
+                        .size(11.5)
+                        .color(CYAN),
+                );
+                ui.add_space(10.0);
+
+                if !self.unlocked || self.secret_key.is_none() {
+                    ui.label("Unlock your wallet to send ORVX.");
+                    return;
+                }
+
+                ui.label(
+                    egui::RichText::new("Recipient (66-hex public key)")
+                        .size(12.0)
+                        .color(TEXT_DIM),
+                );
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.send_recipient)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(560.0)
+                            .hint_text("02… or 03… (66 hex characters)"),
+                    );
+                    if ui.button("Paste").clicked() {
+                        paste_clicked = true;
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("Amount (ORVX)")
+                        .size(12.0)
+                        .color(TEXT_DIM),
+                );
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.send_amount_orvx)
+                            .desired_width(180.0)
+                            .hint_text("0.00000000"),
+                    );
+                    if ui.button("25%").clicked() {
+                        percent_clicked = Some(25);
+                    }
+                    if ui.button("50%").clicked() {
+                        percent_clicked = Some(50);
+                    }
+                    if ui.button("MAX").clicked() {
+                        max_clicked = true;
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("Fee (ORVX)")
+                        .size(12.0)
+                        .color(TEXT_DIM),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.send_fee_orvx)
+                        .desired_width(180.0)
+                        .hint_text("0.0001"),
+                );
+
+                ui.add_space(12.0);
+                // Live remaining balance preview (integer satoshi math, no float drift).
+                match (
+                    parse_orvx_to_sats(&self.send_amount_orvx),
+                    parse_orvx_to_sats(&self.send_fee_orvx),
+                ) {
+                    (Ok(amount), Ok(fee)) => {
+                        let total = amount.saturating_add(fee);
+                        let remaining = spendable as i128 - total as i128;
+                        egui::Frame::new()
+                            .fill(GLASS_BG_ALT)
+                            .stroke(egui::Stroke::new(1.0, GLASS_STROKE))
+                            .inner_margin(egui::vec2(10.0, 8.0))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Amount: {}   +   Fee: {}   =   Total: {}",
+                                        format_orvx(amount),
+                                        format_orvx(fee),
+                                        format_orvx(total)
+                                    ))
+                                    .size(11.0)
+                                    .color(TEXT_MAIN),
+                                );
+                                if remaining >= 0 {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Remaining spendable after send: {}",
+                                            format_orvx(remaining as u64)
+                                        ))
+                                        .size(11.0)
+                                        .color(EMERALD),
+                                    );
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Insufficient balance — short by {}",
+                                            format_orvx((-remaining) as u64)
+                                        ))
+                                        .size(11.0)
+                                        .color(RED),
+                                    );
+                                }
+                            });
+                    }
+                    _ => {
+                        ui.label(
+                            egui::RichText::new("Enter an amount to preview the remaining balance.")
+                                .size(11.0)
+                                .color(TEXT_DIM),
+                        );
+                    }
+                }
+
+                if let Some(error) = &self.send_error {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(error).size(12.0).color(RED));
+                }
+
+                if let Some(status) = &self.send_status {
+                    ui.add_space(10.0);
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgb(0x0B, 0x22, 0x1A))
+                        .stroke(egui::Stroke::new(1.0, EMERALD))
+                        .inner_margin(egui::vec2(12.0, 10.0))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("Transaction submitted to mempool")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(EMERALD),
+                            );
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!("TXID: {}", status.txid))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(WHITE),
+                                )
+                                .wrap(),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("Fee paid: {}", format_orvx(status.fee)))
+                                    .size(11.0)
+                                    .color(TEXT_DIM),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Copy TXID").clicked() {
+                                    copy_txid_clicked = true;
+                                }
+                                if txid_copied {
+                                    ui.label(
+                                        egui::RichText::new("Copied!")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(EMERALD),
+                                    );
+                                }
+                            });
+                        });
+                }
+
+                ui.add_space(14.0);
+                if ui
+                    .add(
+                        Self::primary_button("Send ORVX")
+                            .min_size(egui::vec2(170.0, 36.0)),
+                    )
+                    .clicked()
+                {
+                    send_clicked = true;
+                }
+            });
+        });
+
+        if paste_clicked {
+            self.paste_recipient();
         }
-        if let Some(handle) = self.node_thread.take() {
-            let _ = handle.join();
+        if let Some(percent) = percent_clicked {
+            self.apply_percent(percent);
         }
-        self.node_running = false;
-        self.status = "Node stopped".to_owned();
-        self.log("stopped P2P node".to_owned());
+        if max_clicked {
+            self.apply_max();
+        }
+        if copy_txid_clicked {
+            self.copy_txid(ui);
+        }
+        if send_clicked {
+            self.submit_send();
+        }
     }
 
-    fn refresh_chain_status(&mut self) {
-        let _ = self.ensure_runtime();
-        let height = self.height();
-        let balance_msg = if let Some(balance) = self.balances() {
-            format!(
-                "height={} total={} spendable={} immature={}",
-                height,
-                format_orvx(balance.total),
-                format_orvx(balance.spendable),
-                format_orvx(balance.immature)
-            )
-        } else {
-            format!("height={} (no key loaded)", height)
+    fn node_miner_panel(&mut self, ui: &mut egui::Ui) {
+        let mut start_clicked = false;
+        let mut stop_clicked = false;
+        let max_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1);
+        if self.threads > max_cores {
+            self.threads = max_cores;
+        }
+        if self.mine_to.is_empty() && !self.public_key_hex.is_empty() {
+            self.mine_to = self.public_key_hex.clone();
+        }
+        let listen_port = match self.network {
+            NetworkId::Mainnet => 8333,
+            NetworkId::Testnet => 18333,
+            NetworkId::Regtest => 18444,
         };
-        self.log(format!("chain status refreshed: {balance_msg}"));
+
+        Self::card_frame().show(ui, |ui| {
+            ui.set_max_width(900.0);
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new("Node & Miner")
+                        .size(16.0)
+                        .strong()
+                        .color(ORANGE),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Local P2P node (port {listen_port}) with optional CPU miner. Consensus rules are unchanged.",
+                    ))
+                    .size(11.0)
+                    .color(TEXT_DIM),
+                );
+                ui.add_space(10.0);
+
+                ui.label(
+                    egui::RichText::new("Mine to (66-hex public key)")
+                        .size(12.0)
+                        .color(CYAN),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.mine_to)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(600.0)
+                        .hint_text("Auto-filled with your public address"),
+                );
+
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("CPU Threads")
+                        .size(12.0)
+                        .color(CYAN),
+                );
+                ui.add(egui::Slider::new(&mut self.threads, 1..=max_cores).text("threads"));
+
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("Connect Peer (host:port, optional)")
+                        .size(12.0)
+                        .color(CYAN),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.connect_peer)
+                        .desired_width(260.0)
+                        .hint_text("127.0.0.1:8333"),
+                );
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.node_running,
+                            Self::primary_button("Start Node & Miner"),
+                        )
+                        .clicked()
+                    {
+                        start_clicked = true;
+                    }
+                    if ui
+                        .add_enabled(self.node_running, egui::Button::new("Stop"))
+                        .clicked()
+                    {
+                        stop_clicked = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(if self.node_running {
+                            format!(
+                                "● Running — height {}",
+                                self.height().max(self.observed_height)
+                            )
+                        } else {
+                            "● Stopped".to_owned()
+                        })
+                        .size(11.0)
+                        .color(if self.node_running { EMERALD } else { RED }),
+                    );
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("Live Block Log")
+                        .size(12.0)
+                        .color(CYAN),
+                );
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(0x07, 0x0A, 0x0F))
+                    .stroke(egui::Stroke::new(1.0, GLASS_STROKE))
+                    .inner_margin(egui::vec2(10.0, 8.0))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(240.0)
+                            .min_scrolled_height(240.0)
+                            .stick_to_bottom(true)
+                            .auto_shrink(false)
+                            .show(ui, |ui| {
+                                if self.logs.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("No log entries yet.")
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(TEXT_DIM),
+                                    );
+                                }
+                                for line in &self.logs {
+                                    ui.label(
+                                        egui::RichText::new(line)
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(CYAN),
+                                    );
+                                }
+                            });
+                    });
+            });
+        });
+
+        if start_clicked {
+            self.start_node();
+        }
+        if stop_clicked {
+            self.stop_node();
+        }
     }
 
-    fn reset_send(&mut self) {
-        self.send_error = None;
-        self.send_status = None;
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgb(0x08, 0x0B, 0x10))
+            .inner_margin(egui::vec2(14.0, 5.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let color = if self.status_is_error { RED } else { CYAN };
+                    ui.label(
+                        egui::RichText::new(format!("● {}", self.status))
+                            .size(10.5)
+                            .color(color),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{} v{}", APP_NAME, VERSION))
+                                .size(10.5)
+                                .strong()
+                                .color(TEXT_DIM),
+                        );
+                    });
+                });
+            });
     }
+
+    fn dashboard_screen(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        self.hero_balance_card(ui);
+        ui.add_space(8.0);
+        self.tab_bar(ui);
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| match self.active_tab {
+                Tab::OverviewReceive => self.overview_receive_panel(ui),
+                Tab::Send => self.send_panel(ui),
+                Tab::NodeMiner => self.node_miner_panel(ui),
+            });
+    }
+}
+
+// --- helper widgets ---
+
+fn stat_card(ui: &mut egui::Ui, label: &str, value: &str, value_color: egui::Color32) {
+    egui::Frame::new()
+        .fill(GLASS_BG_ALT)
+        .stroke(egui::Stroke::new(1.0, GLASS_STROKE))
+        .inner_margin(egui::vec2(10.0, 8.0))
+        .corner_radius(egui::CornerRadius::same(10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    egui::RichText::new(label)
+                        .size(10.0)
+                        .color(TEXT_DIM),
+                );
+                ui.label(
+                    egui::RichText::new(value)
+                        .size(14.0)
+                        .strong()
+                        .color(value_color),
+                );
+            });
+        });
+}
+
+fn info_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(format!("{label}:"))
+                .size(11.0)
+                .color(TEXT_DIM),
+        );
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(value)
+                    .size(11.0)
+                    .color(TEXT_MAIN),
+            )
+            .wrap(),
+        );
+    });
+}
+
+fn recently(at: Option<Instant>) -> bool {
+    at.map(|t| t.elapsed() < Duration::from_secs(2)).unwrap_or(false)
+}
+
+fn copy_to_clipboard(ui: &egui::Ui, text: &str) {
+    ui.output_mut(|o| o.commands.push(egui::OutputCommand::CopyText(text.to_owned())));
+    if let Ok(mut clipboard) = arboard::Clipboard::new() {
+        let _ = clipboard.set_text(text.to_owned());
+    }
+}
+
+fn paste_from_clipboard() -> Result<String, String> {
+    let mut clipboard = arboard::Clipboard::new()
+        .map_err(|e| format!("Clipboard unavailable: {e}"))?;
+    clipboard
+        .get_text()
+        .map_err(|e| format!("Could not read clipboard: {e}"))
 }
 
 // --- Free helper functions ---
@@ -1197,7 +2260,56 @@ fn decode_hex_pubkey(hex: &str) -> Result<[u8; 33], String> {
             .map_err(|e| format!("invalid hex at byte {i}: {e}"))?;
         out[i] = byte;
     }
+    if out[0] != 2 && out[0] != 3 {
+        return Err("compressed public key must start with 02 or 03".to_owned());
+    }
     Ok(out)
+}
+
+fn parse_orvx_to_sats(input: &str) -> Result<u64, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("enter an amount".to_owned());
+    }
+    if trimmed.starts_with('-') {
+        return Err("amount must be positive".to_owned());
+    }
+    let (whole, frac) = match trimmed.split_once('.') {
+        Some((whole, frac)) => (whole, frac),
+        None => (trimmed, ""),
+    };
+    if whole.is_empty() && frac.is_empty() {
+        return Err("invalid amount".to_owned());
+    }
+    if frac.len() > 8 {
+        return Err("at most 8 decimal places are allowed".to_owned());
+    }
+    if !whole.chars().all(|c| c.is_ascii_digit()) || !frac.chars().all(|c| c.is_ascii_digit()) {
+        return Err("invalid amount format".to_owned());
+    }
+    let whole_value: u64 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().map_err(|_| "amount is too large".to_owned())?
+    };
+    let mut frac_value: u64 = 0;
+    for (i, ch) in frac.chars().enumerate() {
+        let digit = ch.to_digit(10).unwrap_or(0) as u64;
+        let place = 10u64.pow(7 - i as u32);
+        frac_value = frac_value.saturating_add(digit * place);
+    }
+    whole_value
+        .checked_mul(COIN)
+        .and_then(|value| value.checked_add(frac_value))
+        .ok_or_else(|| "amount is too large".to_owned())
+}
+
+fn format_sats(sats: u64) -> String {
+    format!("{}.{:08}", sats / COIN, sats % COIN)
+}
+
+fn format_orvx(amount: u64) -> String {
+    format!("{} ORVX", format_sats(amount))
 }
 
 fn now_secs() -> u64 {
@@ -1207,16 +2319,12 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn network_label(network: NetworkId) -> &'static str {
+fn network_title(network: NetworkId) -> &'static str {
     match network {
-        NetworkId::Mainnet => "mainnet",
-        NetworkId::Testnet => "testnet",
-        NetworkId::Regtest => "regtest",
+        NetworkId::Mainnet => "Mainnet",
+        NetworkId::Testnet => "Testnet",
+        NetworkId::Regtest => "Regtest",
     }
-}
-
-fn format_orvx(amount: u64) -> String {
-    format!("{}.{:08} ORVX", amount / COIN, amount % COIN)
 }
 
 // --- eframe::App impl ---
@@ -1224,56 +2332,63 @@ fn format_orvx(amount: u64) -> String {
 impl eframe::App for OrvexWalletApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         Self::style_ctx(ui.ctx());
+        self.drain_node_events();
+        self.maybe_refresh_chain();
 
-        egui::Panel::top("top_bar")
-            .show(ui, |ui| self.top_bar(ui));
+        if self.screen == Screen::Dashboard {
+            egui::Panel::top("top_bar")
+                .frame(egui::Frame::new().fill(OBSIDIAN))
+                .show(ui, |ui| self.top_bar(ui));
+        }
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.add_space(6.0);
-            self.hero_balance_card(ui);
-            ui.add_space(10.0);
-            self.tab_bar(ui);
-            ui.add_space(10.0);
-
-            egui::ScrollArea::vertical()
-                .auto_shrink(false)
-                .show(ui, |ui| {
-                    egui::Frame::new()
-                        .fill(OBSIDIAN)
-                        .inner_margin(egui::vec2(14.0, 14.0))
-                        .show(ui, |ui| match self.active_tab {
-                            Tab::OverviewReceive => self.overview_receive_panel(ui),
-                            Tab::Send => self.send_panel(ui),
-                            Tab::NodeMiner => self.node_miner_panel(ui),
-                        });
-                });
-
-            ui.add_space(10.0);
-        });
-
-        // Persistent status strip at bottom.
         egui::Panel::bottom("status_bar")
-            .show(ui, |ui| {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("Status: {}", self.status))
-                            .size(10.0)
-                            .weak()
-                            .color(CYAN),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(format!("v{}", VERSION))
-                                .size(10.0)
-                                .weak(),
-                        );
-                    });
-                });
-                ui.add_space(4.0);
+            .frame(egui::Frame::new().fill(egui::Color32::from_rgb(0x08, 0x0B, 0x10)))
+            .show(ui, |ui| self.status_bar(ui));
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(OBSIDIAN).inner_margin(egui::vec2(14.0, 8.0)))
+            .show(ui, |ui| match self.screen {
+                Screen::Welcome => self.welcome_screen(ui),
+                Screen::CreateWallet => self.create_wallet_screen(ui),
+                Screen::RestoreWallet => self.restore_wallet_screen(ui),
+                Screen::Unlock => self.unlock_screen(ui),
+                Screen::Dashboard => self.dashboard_screen(ui),
             });
 
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        ui.ctx().request_repaint_after(Duration::from_millis(300));
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_orvx_amounts_without_float_drift() {
+        assert_eq!(parse_orvx_to_sats("0.0001").unwrap(), 10_000);
+        assert_eq!(parse_orvx_to_sats("1").unwrap(), COIN);
+        assert_eq!(parse_orvx_to_sats("1.5").unwrap(), 150_000_000);
+        assert_eq!(parse_orvx_to_sats("0.00000001").unwrap(), 1);
+        assert!(parse_orvx_to_sats("-1").is_err());
+        assert!(parse_orvx_to_sats("1.123456789").is_err());
+        assert!(parse_orvx_to_sats("abc").is_err());
+        assert_eq!(format_sats(10_000), "0.00010000");
+    }
+
+    #[test]
+    fn decodes_public_keys_and_secrets() {
+        let secret = [1u8; 32];
+        let public_key = public_key_from_secret(secret).unwrap();
+        let pub_hex = encode_hex(&public_key);
+        assert_eq!(pub_hex.len(), 66);
+        assert_eq!(decode_hex_pubkey(&pub_hex).unwrap(), public_key);
+        assert!(decode_hex_pubkey(&encode_hex(&[0u8; 33])).is_err());
+        assert_eq!(decode_hex_secret(&encode_hex(&secret)).unwrap(), secret);
+        assert!(decode_hex_secret("00").is_err());
+    }
+
+    #[test]
+    fn version_is_0_2_0() {
+        assert_eq!(VERSION, "0.2.0");
+    }
+}
