@@ -90,6 +90,7 @@ struct SendStatus {
 enum NodeEvent {
     Log(String),
     Block(u64),
+    Peers(usize),
     Failed(String),
 }
 
@@ -153,6 +154,7 @@ pub struct OrvexWalletApp {
     node_shutdown: Option<Arc<AtomicBool>>,
     node_thread: Option<thread::JoinHandle<()>>,
     node_rx: Option<Receiver<NodeEvent>>,
+    connected_peers: usize,
     observed_height: u64,
     chain_dirty: bool,
     last_chain_refresh: Option<Instant>,
@@ -209,6 +211,7 @@ impl Default for OrvexWalletApp {
             node_shutdown: None,
             node_thread: None,
             node_rx: None,
+            connected_peers: 0,
             observed_height: 0,
             chain_dirty: false,
             last_chain_refresh: None,
@@ -787,10 +790,11 @@ impl OrvexWalletApp {
                 }
             }
         };
-        let connect: Vec<SocketAddr> = if self.connect_peer.trim().is_empty() {
+        let custom_peer = self.connect_peer.trim().to_owned();
+        let connect: Vec<SocketAddr> = if custom_peer.is_empty() {
             Vec::new()
         } else {
-            match orvex_node::resolve_peer_addresses(self.connect_peer.trim()) {
+            match orvex_node::resolve_peer_addresses(&custom_peer) {
                 Ok(addresses) => addresses,
                 Err(error) => {
                     let message = format!("Invalid peer address (expected host:port): {error}");
@@ -813,12 +817,28 @@ impl OrvexWalletApp {
 
         let handle = thread::spawn(move || {
             let mut connect = connect;
+            let mut peer_labels: Vec<(SocketAddr, String)> = Vec::new();
+
+            for address in &connect {
+                let label = if custom_peer.is_empty() {
+                    address.to_string()
+                } else {
+                    custom_peer.clone()
+                };
+                if !peer_labels.iter().any(|(known, _)| known == address) {
+                    peer_labels.push((*address, label));
+                }
+            }
+
             for seed in orvex_node::default_seed_peers(network) {
                 match orvex_node::resolve_peer_addresses(seed) {
                     Ok(addresses) => {
                         for address in addresses {
                             if !connect.contains(&address) {
                                 connect.push(address);
+                            }
+                            if !peer_labels.iter().any(|(known, _)| *known == address) {
+                                peer_labels.push((address, (*seed).to_owned()));
                             }
                         }
                     }
@@ -832,6 +852,7 @@ impl OrvexWalletApp {
 
             let mut config = P2pConfig::new(network, data_dir);
             config = config.with_threads(threads);
+            config = config.with_load_saved_peers(true);
             if !connect.is_empty() {
                 config = config.with_connect(connect);
             }
@@ -852,6 +873,8 @@ impl OrvexWalletApp {
                     }
                     let mut last_height = node.runtime().height();
                     let mut last_peers = node.peer_count();
+                    let mut last_peer_addresses: Vec<SocketAddr> = Vec::new();
+                    let _ = tx.send(NodeEvent::Peers(last_peers));
                     while !shutdown_worker.load(Ordering::Relaxed) {
                         if let Err(error) = node.poll_once(now_secs()) {
                             let _ = tx.send(NodeEvent::Log(format!("node error: {error:?}")));
@@ -865,8 +888,22 @@ impl OrvexWalletApp {
                         let peers = node.peer_count();
                         if peers != last_peers {
                             last_peers = peers;
+                            let _ = tx.send(NodeEvent::Peers(peers));
                             let _ = tx.send(NodeEvent::Log(format!("connected peers: {peers}")));
                         }
+                        let current_peer_addresses = node.peer_addresses();
+                        for address in &current_peer_addresses {
+                            if !last_peer_addresses.contains(address) {
+                                let label = peer_labels
+                                    .iter()
+                                    .find(|(known, _)| known == address)
+                                    .map(|(_, label)| label.clone())
+                                    .unwrap_or_else(|| address.to_string());
+                                let _ =
+                                    tx.send(NodeEvent::Log(format!("connected peer: {label}")));
+                            }
+                        }
+                        last_peer_addresses = current_peer_addresses;
                         thread::sleep(Duration::from_millis(25));
                     }
                     let _ = tx.send(NodeEvent::Log("P2P node stopped".to_owned()));
@@ -881,6 +918,7 @@ impl OrvexWalletApp {
         self.node_thread = Some(handle);
         self.node_rx = Some(rx);
         self.node_running = true;
+        self.connected_peers = 0;
         self.log(format!(
             "starting {} node + miner with {threads} thread(s)",
             network_title(self.network)
@@ -898,6 +936,7 @@ impl OrvexWalletApp {
         self.node_rx = None;
         let was_running = self.node_running;
         self.node_running = false;
+        self.connected_peers = 0;
         if was_running {
             self.log("stopped P2P node + miner");
             self.set_status("Node + miner stopped", false);
@@ -929,10 +968,14 @@ impl OrvexWalletApp {
                     self.log(line.clone());
                     self.set_status(line, false);
                 }
+                NodeEvent::Peers(count) => {
+                    self.connected_peers = count;
+                }
                 NodeEvent::Failed(message) => {
                     self.log(message.clone());
                     self.set_status(message, true);
                     self.node_running = false;
+                    self.connected_peers = 0;
                     self.node_rx = None;
                     if let Some(handle) = self.node_thread.take() {
                         let _ = handle.join();
@@ -2155,8 +2198,9 @@ impl OrvexWalletApp {
                     ui.label(
                         egui::RichText::new(if self.node_running {
                             format!(
-                                "● Running — height {}",
-                                self.height().max(self.observed_height)
+                                "● Running — height {} — Peers: {}",
+                                self.height().max(self.observed_height),
+                                self.connected_peers
                             )
                         } else {
                             "● Stopped".to_owned()

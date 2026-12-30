@@ -315,6 +315,10 @@ impl P2pNode {
         self.manager.peer_count()
     }
 
+    pub fn peer_addresses(&self) -> Vec<SocketAddr> {
+        self.manager.peer_addresses().unwrap_or_default()
+    }
+
     pub fn pending_handshake_count(&self) -> usize {
         self.manager.pending_count()
     }
