@@ -16,6 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use orvex_crypto::public_key_from_secret;
+use orvex_node::P2pEvent;
 use orvex_node::p2p_loop::{P2pConfig, P2pNode};
 use orvex_node::runtime::NodeRuntime;
 use orvex_primitives::{COIN, NetworkId};
@@ -873,7 +874,6 @@ impl OrvexWalletApp {
                     }
                     let mut last_height = node.runtime().height();
                     let mut last_peers = node.peer_count();
-                    let mut last_peer_addresses: Vec<SocketAddr> = Vec::new();
                     let _ = tx.send(NodeEvent::Peers(last_peers));
                     while !shutdown_worker.load(Ordering::Relaxed) {
                         if let Err(error) = node.poll_once(now_secs()) {
@@ -891,20 +891,26 @@ impl OrvexWalletApp {
                             let _ = tx.send(NodeEvent::Peers(peers));
                             let _ = tx.send(NodeEvent::Log(format!("connected peers: {peers}")));
                         }
-                        let current_peer_addresses = node.peer_addresses();
-                        for address in &current_peer_addresses {
-                            if !last_peer_addresses.contains(address) {
-                                let label = peer_labels
-                                    .iter()
-                                    .find(|(known, _)| known == address)
-                                    .map(|(_, label)| label.clone())
-                                    .unwrap_or_else(|| address.to_string());
-                                let _ =
-                                    tx.send(NodeEvent::Log(format!("connected peer: {label}")));
-                            }
+                        for event in node.drain_events() {
+                            let line = match event {
+                                P2pEvent::Connected(address) => {
+                                    format!("connected to {}", peer_label(&peer_labels, address))
+                                }
+                                P2pEvent::Disconnected(address) => {
+                                    format!("disconnected from {}", peer_label(&peer_labels, address))
+                                }
+                                P2pEvent::ConnectionError { address, error } => format!(
+                                    "connection error {}: {error}",
+                                    peer_label(&peer_labels, address)
+                                ),
+                                P2pEvent::HandshakeError { address, error } => format!(
+                                    "handshake error {}: {error}",
+                                    peer_label(&peer_labels, address)
+                                ),
+                            };
+                            let _ = tx.send(NodeEvent::Log(line));
                         }
-                        last_peer_addresses = current_peer_addresses;
-                        thread::sleep(Duration::from_millis(25));
+                        thread::sleep(Duration::from_millis(10));
                     }
                     let _ = tx.send(NodeEvent::Log("P2P node stopped".to_owned()));
                 }
@@ -964,7 +970,7 @@ impl OrvexWalletApp {
                 NodeEvent::Block(height) => {
                     self.observed_height = self.observed_height.max(height);
                     self.chain_dirty = true;
-                    let line = format!("⛏ Block #{height} mined — chain height now {height}");
+                    let line = format!("synced height {height}");
                     self.log(line.clone());
                     self.set_status(line, false);
                 }
@@ -2471,6 +2477,14 @@ fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn peer_label(peer_labels: &[(SocketAddr, String)], address: SocketAddr) -> String {
+    peer_labels
+        .iter()
+        .find(|(known, _)| *known == address)
+        .map(|(_, label)| label.clone())
+        .unwrap_or_else(|| address.to_string())
 }
 
 fn network_title(network: NetworkId) -> &'static str {

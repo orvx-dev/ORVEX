@@ -387,6 +387,12 @@ impl PeerManager {
             .map_err(Into::into)
     }
 
+    pub fn peer_start_height(&self, peer_index: usize) -> Option<u64> {
+        self.peers
+            .get(peer_index)
+            .map(|peer| peer.remote_version().start_height)
+    }
+
     pub fn remove_peer(&mut self, peer_index: usize) -> Result<(), PeerManagerError> {
         if peer_index >= self.peers.len() {
             return Err(PeerManagerError::InvalidPeerIndex);

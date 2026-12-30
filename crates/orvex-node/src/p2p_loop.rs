@@ -1,7 +1,8 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -11,12 +12,15 @@ use orvex_block::Block;
 use orvex_genesis::ChainParams;
 use orvex_primitives::{COIN, Height, NetworkId};
 
-use crate::mining::resolve_thread_count;
+use crate::mining::{MiningError, mine_block_with_threads, resolve_thread_count};
 use crate::network::{MessageCommand, NetworkMessage, ORVEX_PROTOCOL_VERSION, PeerVersion};
 use crate::peer_manager::{PeerManager, PeerManagerError, PeerServer};
 use crate::recovery::RecoveryError;
-use crate::runtime::NodeRuntime;
-use crate::sync::{GetHeadersPayload, SyncError, block_message, getheaders_message};
+use crate::runtime::{MiningWork, NodeRuntime};
+use crate::sync::{
+    GetHeadersPayload, HeadersPayload, MAX_HEADERS_PER_MESSAGE, SyncError, block_message,
+    getheaders_message, headers_message,
+};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PEERS: usize = 64;
@@ -26,7 +30,9 @@ const LOOP_IDLE_SLEEP: Duration = Duration::from_millis(2);
 const MAX_ACCEPTS_PER_POLL: usize = 16;
 const MAX_IN_FLIGHT_OUTBOUND_CONNECTS: usize = 8;
 const INITIAL_OUTBOUND_RETRY_BACKOFF: Duration = Duration::from_secs(1);
-const MAX_OUTBOUND_RETRY_BACKOFF: Duration = Duration::from_secs(60);
+const MAX_OUTBOUND_RETRY_BACKOFF: Duration = Duration::from_secs(15);
+const DISCONNECTED_PEER_RETRY_INTERVAL: Duration = Duration::from_secs(15);
+const MINING_BATCH_ATTEMPTS: u64 = 1_000_000;
 const INVALID_MESSAGE_SCORE: u32 = 100;
 const PEER_DISCONNECT_SCORE: u32 = 100;
 const PEER_BAN_SCORE: u32 = 300;
@@ -34,6 +40,7 @@ const PEER_BAN_DURATION: Duration = Duration::from_secs(10 * 60);
 const PEER_SCORE_DECAY_AFTER: Duration = Duration::from_secs(10 * 60);
 const PEERS_FILENAME: &str = "peers.txt";
 const MAX_SAVED_PEERS: usize = 256;
+const MAX_QUEUED_EVENTS: usize = 1024;
 
 #[derive(Debug, Clone, Copy)]
 struct PeerReputation {
@@ -44,13 +51,23 @@ struct PeerReputation {
 
 static NEXT_NONCE: AtomicU64 = AtomicU64::new(1);
 
-type OutboundConnectResult = Result<(SocketAddr, TcpStream), SocketAddr>;
+type OutboundConnectResult = Result<(SocketAddr, TcpStream), (SocketAddr, String)>;
+type MiningOutcome = Result<Block, String>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum P2pEvent {
+    Connected(SocketAddr),
+    Disconnected(SocketAddr),
+    ConnectionError { address: SocketAddr, error: String },
+    HandshakeError { address: SocketAddr, error: String },
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutboundState {
     Idle,
     Connecting,
     Handshaking,
+    Connected,
 }
 
 #[derive(Debug)]
@@ -216,6 +233,17 @@ pub struct P2pNode {
     saved_peers_path: PathBuf,
     saved_peers: BTreeSet<SocketAddr>,
     persist_peers: bool,
+    events: VecDeque<P2pEvent>,
+    mining_sender: Sender<MiningOutcome>,
+    mining_receiver: Receiver<MiningOutcome>,
+    mining_in_flight: bool,
+    mining_stop: Arc<AtomicBool>,
+}
+
+impl Drop for P2pNode {
+    fn drop(&mut self) {
+        self.mining_stop.store(true, Ordering::Relaxed);
+    }
 }
 
 impl P2pNode {
@@ -244,6 +272,7 @@ impl P2pNode {
             config.mine_interval
         };
         let (outbound_sender, outbound_receiver) = mpsc::channel();
+        let (mining_sender, mining_receiver) = mpsc::channel();
         let now = Instant::now();
         let mut outbound_targets: Vec<OutboundTarget> = config
             .connect
@@ -296,6 +325,11 @@ impl P2pNode {
             saved_peers_path,
             saved_peers,
             persist_peers: config.load_saved_peers,
+            events: VecDeque::new(),
+            mining_sender,
+            mining_receiver,
+            mining_in_flight: false,
+            mining_stop: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -317,6 +351,17 @@ impl P2pNode {
 
     pub fn peer_addresses(&self) -> Vec<SocketAddr> {
         self.manager.peer_addresses().unwrap_or_default()
+    }
+
+    pub fn drain_events(&mut self) -> Vec<P2pEvent> {
+        self.events.drain(..).collect()
+    }
+
+    fn push_event(&mut self, event: P2pEvent) {
+        if self.events.len() >= MAX_QUEUED_EVENTS {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
     }
 
     pub fn pending_handshake_count(&self) -> usize {
@@ -430,6 +475,42 @@ impl P2pNode {
         }
     }
 
+    fn headers_announcement_message(&self) -> Result<NetworkMessage, P2pError> {
+        let max_height = self
+            .runtime
+            .height()
+            .min(MAX_HEADERS_PER_MESSAGE as u64);
+        let mut headers = Vec::with_capacity(max_height as usize);
+
+        for height in 1..=max_height {
+            let header = self
+                .runtime
+                .headers()
+                .header_at(height)
+                .ok_or(SyncError::Runtime)?;
+            let raw: [u8; 80] = header
+                .serialize()
+                .try_into()
+                .map_err(|_| SyncError::Runtime)?;
+            headers.push(raw);
+        }
+
+        Ok(headers_message(&HeadersPayload { headers })?)
+    }
+
+    fn send_sync_exchange(&mut self, peer_index: usize) {
+        self.send_initial_getheaders(peer_index);
+
+        let local_height = self.runtime.height();
+        let remote_height = self.manager.peer_start_height(peer_index).unwrap_or(0);
+
+        if local_height > remote_height
+            && let Ok(message) = self.headers_announcement_message()
+        {
+            let _ = self.manager.send_to(peer_index, &message);
+        }
+    }
+
     fn schedule_outbound_retry(&mut self, address: SocketAddr, now: Instant) {
         if let Some(target) = self
             .outbound_targets
@@ -484,19 +565,44 @@ impl P2pNode {
 
                     let version = self.local_version();
 
-                    if self
-                        .manager
-                        .add_outbound_stream(stream, version, Instant::now(), address)
-                        .is_err()
+                    if let Err(error) =
+                        self.manager
+                            .add_outbound_stream(stream, version, Instant::now(), address)
                     {
+                        self.push_event(P2pEvent::HandshakeError {
+                            address,
+                            error: error.to_string(),
+                        });
                         self.schedule_outbound_retry(address, Instant::now());
                     }
                 }
-                Err(address) => self.schedule_outbound_retry(address, Instant::now()),
+                Err((address, error)) => {
+                    self.push_event(P2pEvent::ConnectionError { address, error });
+                    self.schedule_outbound_retry(address, Instant::now());
+                }
             }
         }
 
         let now = Instant::now();
+        let connected_addresses = self.manager.peer_addresses().unwrap_or_default();
+
+        for target in &mut self.outbound_targets {
+            if connected_addresses.contains(&target.address) {
+                if target.state != OutboundState::Connected {
+                    target.state = OutboundState::Connected;
+                    target.attempts = 0;
+                    target.backoff = INITIAL_OUTBOUND_RETRY_BACKOFF;
+                }
+            } else if target.state == OutboundState::Connected {
+                target.state = OutboundState::Idle;
+                target.attempts = 0;
+                target.backoff = INITIAL_OUTBOUND_RETRY_BACKOFF;
+                target.next_attempt_at = now
+                    .checked_add(DISCONNECTED_PEER_RETRY_INTERVAL)
+                    .unwrap_or(now);
+            }
+        }
+
         let banned_ips: HashMap<IpAddr, Instant> = self
             .peer_reputation
             .iter()
@@ -539,7 +645,7 @@ impl P2pNode {
             thread::spawn(move || {
                 let result = TcpStream::connect_timeout(&address, HANDSHAKE_TIMEOUT)
                     .map(|stream| (address, stream))
-                    .map_err(|_| address);
+                    .map_err(|error| (address, error.to_string()));
                 let _ = sender.send(result);
             });
         }
@@ -577,18 +683,32 @@ impl P2pNode {
         let result = self.manager.poll_pending(Instant::now());
 
         for peer_index in result.newly_established {
-            self.send_initial_getheaders(peer_index);
+            if let Ok(address) = self.manager.peer_address(peer_index) {
+                self.push_event(P2pEvent::Connected(address));
+            }
+            self.send_sync_exchange(peer_index);
         }
 
         let now = Instant::now();
 
         for address in result.established_outbound {
-            self.outbound_targets
-                .retain(|target| target.address != address);
+            if let Some(target) = self
+                .outbound_targets
+                .iter_mut()
+                .find(|target| target.address == address)
+            {
+                target.state = OutboundState::Connected;
+                target.attempts = 0;
+                target.backoff = INITIAL_OUTBOUND_RETRY_BACKOFF;
+            }
             self.persist_connected_peer(address);
         }
 
         for address in result.failed_outbound {
+            self.push_event(P2pEvent::HandshakeError {
+                address,
+                error: "handshake failed or timed out".to_owned(),
+            });
             self.schedule_outbound_retry(address, now);
         }
     }
@@ -728,29 +848,65 @@ impl P2pNode {
 
     fn remove_failed_peers(&mut self, failed: &mut Vec<usize>) {
         let now = Instant::now();
+        let addresses = self.manager.peer_addresses().unwrap_or_default();
 
-        if let Ok(addresses) = self.manager.peer_addresses() {
-            for (peer_index, address) in addresses.iter().enumerate() {
-                if self.is_banned(address.ip(), now) {
-                    failed.push(peer_index);
-                }
+        for (peer_index, address) in addresses.iter().enumerate() {
+            if self.is_banned(address.ip(), now) {
+                failed.push(peer_index);
             }
         }
 
         failed.sort_unstable();
         failed.dedup();
 
+        let removed: Vec<SocketAddr> = failed
+            .iter()
+            .filter_map(|peer_index| addresses.get(*peer_index).copied())
+            .collect();
+
         for peer_index in failed.drain(..).rev() {
             let _ = self.manager.remove_peer(peer_index);
+        }
+
+        for address in removed {
+            self.push_event(P2pEvent::Disconnected(address));
         }
     }
 
     fn maybe_mine(&mut self, current_time: u64) -> Result<(), P2pError> {
+        while let Ok(outcome) = self.mining_receiver.try_recv() {
+            self.mining_in_flight = false;
+
+            match outcome {
+                Ok(block) => {
+                    let height = match self.runtime.process_block(block.clone(), current_time) {
+                        Ok(height) => height,
+                        Err(_) => {
+                            self.next_mine_at = Instant::now() + self.mine_interval;
+                            continue;
+                        }
+                    };
+
+                    let message = block_message(&block)?;
+                    self.broadcast(&message);
+                    println!(
+                        "{}",
+                        format_block_status(height, &block, self.peer_count())
+                    );
+                    self.next_mine_at = Instant::now() + self.mine_interval;
+                }
+                Err(error) => {
+                    eprintln!("mining error: {error}");
+                    self.next_mine_at = Instant::now() + self.mine_interval;
+                }
+            }
+        }
+
         let Some(miner_script) = self.mine_to.clone() else {
             return Ok(());
         };
 
-        if Instant::now() < self.next_mine_at {
+        if self.mining_in_flight || Instant::now() < self.next_mine_at {
             return Ok(());
         }
 
@@ -763,28 +919,18 @@ impl P2pNode {
         let block_time = current_time.max(u64::from(previous_header.timestamp).saturating_add(1));
         let timestamp =
             u32::try_from(block_time).map_err(|_| P2pError::TimestampOutOfRange)?;
+        let work = self.runtime.prepare_mining_work(timestamp, miner_script)?;
 
-        let height = self.runtime.build_mine_and_process_block_with_threads(
-            timestamp,
-            block_time,
-            miner_script,
-            u64::MAX,
-            self.threads,
-        )?;
+        self.mining_in_flight = true;
+        let sender = self.mining_sender.clone();
+        let stop = Arc::clone(&self.mining_stop);
+        let threads = self.threads;
 
-        let block = self
-            .runtime
-            .block_store()
-            .read_block(height)
-            .map_err(|error| P2pError::Recovery(RecoveryError::from(error)))?;
-        let message = block_message(&block)?;
+        thread::spawn(move || {
+            let outcome = mine_work_in_batches(work, block_time, threads, &stop);
+            let _ = sender.send(outcome);
+        });
 
-        self.broadcast(&message);
-        println!(
-            "{}",
-            format_block_status(height, &block, self.peer_count())
-        );
-        self.next_mine_at = Instant::now() + self.mine_interval;
         Ok(())
     }
 
@@ -798,6 +944,44 @@ impl P2pNode {
         }
 
         self.remove_failed_peers(&mut failed);
+    }
+}
+
+fn mine_work_in_batches(
+    work: MiningWork,
+    current_time: u64,
+    threads: usize,
+    stop: &AtomicBool,
+) -> MiningOutcome {
+    let mut block = work.block;
+    let mut nonce_start = u64::from(block.header.nonce);
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err("mining cancelled".to_owned());
+        }
+
+        if nonce_start > u64::from(u32::MAX) {
+            return Err("nonce range exhausted".to_owned());
+        }
+
+        block.header.nonce = nonce_start as u32;
+
+        match mine_block_with_threads(
+            block.clone(),
+            work.median_time_past,
+            current_time,
+            work.pow_limit_bits,
+            MINING_BATCH_ATTEMPTS,
+            threads,
+        ) {
+            Ok(mined) => return Ok(mined),
+            Err(MiningError::NonceExhausted) => {
+                let available = u64::from(u32::MAX) - nonce_start + 1;
+                nonce_start += MINING_BATCH_ATTEMPTS.min(available);
+            }
+            Err(error) => return Err(format!("{error:?}")),
+        }
     }
 }
 
@@ -924,6 +1108,7 @@ fn generate_nonce() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orvex_crypto::public_key_from_secret;
     use orvex_genesis::GENESIS_TIMESTAMP;
     use std::fs;
     use std::net::TcpListener;
@@ -1070,6 +1255,99 @@ mod tests {
 
         drop(node);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn outbound_dial_syncs_blocks_from_nonzero_peer_over_tcp() {
+        let miner_key = public_key_from_secret([7u8; 32]).unwrap();
+        let low_directory = test_directory("sync-low");
+        let low_config = P2pConfig::new(NetworkId::Regtest, &low_directory)
+            .with_listen("127.0.0.1:0".parse().unwrap())
+            .with_load_saved_peers(false);
+        let mut low = P2pNode::bind(&low_config, u64::from(GENESIS_TIMESTAMP)).unwrap();
+        let low_address = low.local_address().unwrap();
+        assert_eq!(low.runtime().height(), 0);
+
+        let high_directory = test_directory("sync-high");
+        let high_config = P2pConfig::new(NetworkId::Regtest, &high_directory)
+            .with_listen("127.0.0.1:0".parse().unwrap())
+            .with_connect(vec![low_address])
+            .with_load_saved_peers(false);
+        let mut high_runtime = NodeRuntime::start_network(
+            &high_directory,
+            NetworkId::Regtest,
+            u64::from(GENESIS_TIMESTAMP),
+        )
+        .unwrap();
+
+        for height in 1..=3u32 {
+            let timestamp = GENESIS_TIMESTAMP.saturating_add(height);
+            high_runtime
+                .build_mine_and_process_block_with_threads(
+                    timestamp,
+                    u64::from(timestamp),
+                    miner_key.to_vec(),
+                    1_000_000,
+                    1,
+                )
+                .unwrap();
+        }
+
+        let expected_height = high_runtime.height();
+        let expected_tip = high_runtime
+            .headers()
+            .header_at(expected_height)
+            .unwrap()
+            .hash();
+        let mut high = P2pNode::from_runtime(&high_config, high_runtime).unwrap();
+
+        let current_time = u64::from(GENESIS_TIMESTAMP).saturating_add(10);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut high_saw_connection = false;
+        let mut low_saw_connection = false;
+
+        while Instant::now() < deadline {
+            high.poll_once(current_time).unwrap();
+            low.poll_once(current_time).unwrap();
+
+            for event in high.drain_events() {
+                if let P2pEvent::Connected(address) = event {
+                    assert_eq!(address, low_address);
+                    high_saw_connection = true;
+                }
+            }
+
+            for event in low.drain_events() {
+                if let P2pEvent::Connected(_) = event {
+                    low_saw_connection = true;
+                }
+            }
+
+            if low.runtime().height() == expected_height {
+                break;
+            }
+
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(high_saw_connection, "high node did not connect to low peer");
+        assert!(low_saw_connection, "low node did not accept high peer");
+        assert_eq!(low.runtime().height(), expected_height);
+        assert_eq!(
+            low.runtime()
+                .headers()
+                .header_at(expected_height)
+                .unwrap()
+                .hash(),
+            expected_tip
+        );
+        assert_eq!(high.peer_count(), 1);
+        assert_eq!(low.peer_count(), 1);
+
+        drop(low);
+        drop(high);
+        fs::remove_dir_all(low_directory).unwrap();
+        fs::remove_dir_all(high_directory).unwrap();
     }
 
     #[test]

@@ -28,6 +28,14 @@ pub struct SyncOutcome {
     pub relay: Vec<NetworkMessage>,
 }
 
+/// A validated block template ready for proof-of-work search.
+#[derive(Debug, Clone)]
+pub struct MiningWork {
+    pub block: Block,
+    pub median_time_past: u32,
+    pub pow_limit_bits: u32,
+}
+
 pub const MAX_REORG_DEPTH: Height = 100;
 pub const MAX_SIDE_BRANCH_BLOCKS: usize = 256;
 pub const MAX_PENDING_ADVERTISED_HEADERS: usize = 2_000;
@@ -524,20 +532,17 @@ impl NodeRuntime {
         )
     }
 
-    pub fn build_mine_and_process_block_with_threads(
-        &mut self,
+    pub fn prepare_mining_work(
+        &self,
         timestamp: u32,
-        current_time: u64,
         miner_locking_script: Vec<u8>,
-        max_attempts: u64,
-        threads: usize,
-    ) -> Result<Height, RecoveryError> {
+    ) -> Result<MiningWork, RecoveryError> {
         let next_height = self
             .height
             .checked_add(1)
             .ok_or(RecoveryError::HeightOverflow)?;
 
-        let mut candidate =
+        let candidate =
             crate::template::build_block_template(next_height, timestamp, miner_locking_script)
                 .map_err(|error| RecoveryError::Template(format!("{error:?}")))?;
 
@@ -572,7 +577,7 @@ impl NodeRuntime {
 
         transactions.extend(pending_transactions);
 
-        candidate = Block::new(
+        let mut candidate = Block::new(
             candidate.header.version,
             candidate.header.previous_block_hash,
             candidate.header.timestamp,
@@ -582,7 +587,50 @@ impl NodeRuntime {
         )
         .map_err(|error| RecoveryError::Template(format!("{error:?}")))?;
 
-        self.mine_and_process_block_with_threads(candidate, current_time, max_attempts, threads)
+        let previous = self.headers.header_at(self.height).ok_or_else(|| {
+            RecoveryError::HeaderValidation("Previous header is unavailable".to_string())
+        })?;
+
+        let median_time_past = self
+            .headers
+            .median_time_past()
+            .map_err(|error| RecoveryError::HeaderValidation(format!("{error:?}")))?;
+
+        let expected_bits = self
+            .headers
+            .expected_difficulty_bits(next_height, self.pow_limit_bits)
+            .map_err(|error| RecoveryError::HeaderValidation(format!("{error:?}")))?;
+
+        candidate.header.previous_block_hash = previous.hash();
+        candidate.header.difficulty_bits = expected_bits;
+
+        Ok(MiningWork {
+            block: candidate,
+            median_time_past,
+            pow_limit_bits: self.pow_limit_bits,
+        })
+    }
+
+    pub fn build_mine_and_process_block_with_threads(
+        &mut self,
+        timestamp: u32,
+        current_time: u64,
+        miner_locking_script: Vec<u8>,
+        max_attempts: u64,
+        threads: usize,
+    ) -> Result<Height, RecoveryError> {
+        let work = self.prepare_mining_work(timestamp, miner_locking_script)?;
+        let mined = crate::mining::mine_block_with_threads(
+            work.block,
+            work.median_time_past,
+            current_time,
+            work.pow_limit_bits,
+            max_attempts,
+            threads,
+        )
+        .map_err(|error| RecoveryError::Mining(format!("{error:?}")))?;
+
+        self.process_block(mined, current_time)
     }
 
     pub fn handle_sync_message(
