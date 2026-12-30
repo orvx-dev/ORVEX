@@ -130,7 +130,7 @@ Verify the binaries:
   falling back to `%APPDATA%\ORVEX\mainnet-data`).
 
 The wallet connects outbound to the built-in DNS seed peers for the selected
-network (Mainnet uses `orvex-seed1.duckdns.org:9333`) plus any custom peer you
+network (Mainnet uses `substrate-sect.tun.ply.gg:25565`) plus any custom peer you
 enter. Successfully connected peers are remembered in `<data_dir>/peers.txt`.
 The wallet never changes consensus rules; it runs the same `orvex-node`
 validation and networking stack as the CLI.
@@ -156,7 +156,7 @@ Defaults:
 - `--listen 0.0.0.0:<network default port>`
 - `--connect` may be supplied more than once and accepts `host:port` strings
   (DNS hostnames or raw `IP:port` addresses).
-- Mainnet enables DNS seed discovery by default (`orvex-seed1.duckdns.org:9333`).
+- Mainnet enables DNS seed discovery by default (`substrate-sect.tun.ply.gg:25565`).
   `--no-seeds` disables default seed peers and saved peer loading.
 
 Amounts accepted by `--amount` and `--fee` are integer satoshis. Public keys
@@ -277,7 +277,7 @@ available cores).
 ### DNS seed discovery and saved peers
 
 On Mainnet the node bootstraps from the DNS seed
-`orvex-seed1.duckdns.org:9333`. Seed and `--connect` peer strings are resolved
+`substrate-sect.tun.ply.gg:25565`. Seed and `--connect` peer strings are resolved
 with the operating system resolver (`std::net::ToSocketAddrs`), so both DNS
 hostnames and raw `IP:port` addresses work. A failed DNS seed lookup prints a
 warning and does not prevent the node from starting.
@@ -298,7 +298,7 @@ Example node connecting to a DNS hostname instead of a raw IP address:
 ```bash
 orvex-node run \
   --listen 0.0.0.0:19444 \
-  --connect orvex-seed1.duckdns.org:9333 \
+  --connect substrate-sect.tun.ply.gg:25565 \
   --network mainnet \
   --data ./mainnet-data
 ```

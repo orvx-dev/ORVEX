@@ -137,7 +137,7 @@ while using independent genesis blocks, proof-of-work limits, and ports.
   addresses are temporarily banned.
 - Outbound connection failures use exponential backoff with a bounded retry
   delay.
-- Mainnet bootstraps through the DNS seed `orvex-seed1.duckdns.org:9333`.
+- Mainnet bootstraps through the DNS seed `substrate-sect.tun.ply.gg:25565`.
   Hostnames are resolved with the operating system resolver; raw `IP:port`
   addresses are also accepted.
 - Successfully connected outbound peers are persisted to `<data_dir>/peers.txt`
