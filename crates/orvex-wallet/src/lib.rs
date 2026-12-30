@@ -790,10 +790,10 @@ impl OrvexWalletApp {
         let connect: Vec<SocketAddr> = if self.connect_peer.trim().is_empty() {
             Vec::new()
         } else {
-            match self.connect_peer.trim().parse() {
-                Ok(addr) => vec![addr],
-                Err(_) => {
-                    let message = "Invalid peer address (expected host:port)".to_owned();
+            match orvex_node::resolve_peer_addresses(self.connect_peer.trim()) {
+                Ok(addresses) => addresses,
+                Err(error) => {
+                    let message = format!("Invalid peer address (expected host:port): {error}");
                     self.set_status(message.clone(), true);
                     self.log(message);
                     return;
@@ -812,6 +812,24 @@ impl OrvexWalletApp {
         let (tx, rx): (Sender<NodeEvent>, Receiver<NodeEvent>) = mpsc::channel();
 
         let handle = thread::spawn(move || {
+            let mut connect = connect;
+            for seed in orvex_node::default_seed_peers(network) {
+                match orvex_node::resolve_peer_addresses(seed) {
+                    Ok(addresses) => {
+                        for address in addresses {
+                            if !connect.contains(&address) {
+                                connect.push(address);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let _ = tx.send(NodeEvent::Log(format!(
+                            "seed peer {seed} unavailable: {error}"
+                        )));
+                    }
+                }
+            }
+
             let mut config = P2pConfig::new(network, data_dir);
             config = config.with_threads(threads);
             if !connect.is_empty() {
@@ -2061,9 +2079,9 @@ impl OrvexWalletApp {
             self.mine_to = self.public_key_hex.clone();
         }
         let listen_port = match self.network {
-            NetworkId::Mainnet => 8333,
-            NetworkId::Testnet => 18333,
-            NetworkId::Regtest => 18444,
+            NetworkId::Mainnet => 9333,
+            NetworkId::Testnet => 19333,
+            NetworkId::Regtest => 19444,
         };
 
         Self::card_frame().show(ui, |ui| {
@@ -2114,7 +2132,7 @@ impl OrvexWalletApp {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.connect_peer)
                         .desired_width(260.0)
-                        .hint_text("127.0.0.1:8333"),
+                        .hint_text("127.0.0.1:9333"),
                 );
 
                 ui.add_space(12.0);

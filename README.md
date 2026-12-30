@@ -10,7 +10,11 @@ and fork choice by cumulative proof-of-work.
 
 The workspace contains the full protocol stack, from cryptographic primitives
 through consensus, block/transaction validation, node runtime, P2P networking,
-and the `orvex-node` command-line wallet/miner/node binary.
+the `orvex-node` command-line wallet/miner/node binary, and the `orvex-wallet`
+self-custodial desktop wallet (`orvex-wallet.exe` on Windows).
+
+For the full project overview, monetary policy, security model, and roadmap,
+see [WHITEPAPER.md](WHITEPAPER.md).
 
 ## Monetary and consensus parameters
 
@@ -74,6 +78,7 @@ node data directory, so side-chain blocks remain available during reorgs.
 | `orvex-consensus` | Compact target decoding/encoding, difficulty retargeting, proof-of-work checks, and header/block consensus validation |
 | `orvex-genesis` | Mainnet/Testnet/Regtest chain parameters and genesis block construction |
 | `orvex-node` | UTXO set, wallet transaction construction, mempool, block templates, mining, block storage/recovery, snapshots, P2P handshake/peer management, sync message handling, fork choice/reorg, polling P2P loop, and the `orvex-node` CLI |
+| `orvex-wallet` | Self-custodial `egui` desktop wallet: 12-word recovery wizard, encrypted keystore, dashboard, QR card, send flow, and local node/miner controls |
 
 Key modules in `orvex-node`:
 
@@ -92,20 +97,43 @@ Requires a current Rust toolchain (the workspace uses Rust 2024 edition).
 
 ```bash
 cargo build --release -p orvex-node
+cargo build --release -p orvex-wallet
 cargo test --workspace
 cargo clippy --workspace --all-targets
 ```
 
-On Windows the release binary is written to
-`target\release\orvex-node.exe`; on Unix-like systems it is
-`target/release/orvex-node`.
+On Windows the release binaries are written to
+`target\release\orvex-node.exe` and `target\release\orvex-wallet.exe`; on
+Unix-like systems they are `target/release/orvex-node` and
+`target/release/orvex-wallet`.
 
-Verify the binary:
+Verify the binaries:
 
 ```bash
 ./target/release/orvex-node --help
 ./target/release/orvex-node status --network regtest --data ./dev-data
+./target/release/orvex-wallet
 ```
+
+## Desktop wallet (`orvex-wallet.exe`)
+
+`orvex-wallet.exe` is the self-custodial desktop wallet for ORVEX. It provides:
+
+- A first-run wizard to generate a new 12-word BIP-39-style recovery phrase or
+  restore from a 12-word phrase or 64-hex private key.
+- An encrypted `wallet.keystore` unlocked with a user password. Keys are
+  generated locally with OS entropy and never leave the machine.
+- A dashboard with address, balance, QR code card, and send flow.
+- Local node and CPU miner controls, including thread selection, a custom peer
+  field, and a live node/miner log.
+- A configurable data folder (defaults to `mainnet-data` beside the executable,
+  falling back to `%APPDATA%\ORVEX\mainnet-data`).
+
+The wallet connects outbound to the built-in DNS seed peers for the selected
+network (Mainnet uses `orvex-seed1.duckdns.org:9333`) plus any custom peer you
+enter. Successfully connected peers are remembered in `<data_dir>/peers.txt`.
+The wallet never changes consensus rules; it runs the same `orvex-node`
+validation and networking stack as the CLI.
 
 ## CLI usage
 
@@ -115,7 +143,7 @@ orvex-node status [--network mainnet|testnet|regtest] [--data <path>]
 orvex-node mine --pubkey <66-hex> [--blocks <n>] [--network mainnet|testnet|regtest] [--data <path>]
 orvex-node balance --pubkey <66-hex> [--network mainnet|testnet|regtest] [--data <path>]
 orvex-node send (--privkey <64-hex> | --privkey-file <path>) --to <66-hex> --amount <satoshis> [--fee <satoshis>] [--network mainnet|testnet|regtest] [--data <path>]
-orvex-node run [--listen <addr>] [--connect <addr>]... [--mine-to <66-hex>] [--network mainnet|testnet|regtest] [--data <path>]
+orvex-node run [--listen <addr>] [--connect <host:port>]... [--mine-to <66-hex>] [--threads <n>] [--no-seeds] [--network mainnet|testnet|regtest] [--data <path>]
 ```
 
 Defaults:
@@ -124,8 +152,12 @@ Defaults:
 - `--data ./orvex-data`
 - `--blocks 1`
 - `--fee 0`
+- `--threads 1` (`0` auto-detects all available CPU cores)
 - `--listen 0.0.0.0:<network default port>`
-- `--connect` may be supplied more than once.
+- `--connect` may be supplied more than once and accepts `host:port` strings
+  (DNS hostnames or raw `IP:port` addresses).
+- Mainnet enables DNS seed discovery by default (`orvex-seed1.duckdns.org:9333`).
+  `--no-seeds` disables default seed peers and saved peer loading.
 
 Amounts accepted by `--amount` and `--fee` are integer satoshis. Public keys
 are 33-byte compressed keys encoded as 66 hexadecimal characters; private keys
@@ -239,7 +271,37 @@ orvex-node run \
 relays accepted blocks and transactions to other peers, responds to pings, and
 keeps the node alive until the process is terminated. If `--mine-to` is
 provided, the node mines continuously at its configured interval and broadcasts
-each new block.
+each new block. Use `--threads <n>` to control CPU mining threads (`0` uses all
+available cores).
+
+### DNS seed discovery and saved peers
+
+On Mainnet the node bootstraps from the DNS seed
+`orvex-seed1.duckdns.org:9333`. Seed and `--connect` peer strings are resolved
+with the operating system resolver (`std::net::ToSocketAddrs`), so both DNS
+hostnames and raw `IP:port` addresses work. A failed DNS seed lookup prints a
+warning and does not prevent the node from starting.
+
+Successfully connected outbound peers are persisted to
+`<data_dir>/peers.txt` and loaded automatically on later runs. Pass
+`--no-seeds` to disable both default seed peers and saved peer loading when
+running isolated or private networks.
+
+Example Mainnet node using the default DNS seed:
+
+```bash
+orvex-node run --network mainnet --data ./mainnet-data --mine-to <66-hex> --threads 4
+```
+
+Example node connecting to a DNS hostname instead of a raw IP address:
+
+```bash
+orvex-node run \
+  --listen 0.0.0.0:19444 \
+  --connect orvex-seed1.duckdns.org:9333 \
+  --network mainnet \
+  --data ./mainnet-data
+```
 
 ## Storage layout
 
@@ -248,6 +310,10 @@ A node data directory contains:
 - `<20-digit-height>.blk` — serialized canonical blocks for the active chain.
 - `objects/<block-hash>.blk` — content-addressed copies of all processed blocks, including side-chain blocks.
 - `mempool.dat` — pending transactions persisted by CLI `send`/`mine` operations.
+- `peers.txt` — outbound peer addresses that completed a handshake; reloaded on
+  later runs unless `--no-seeds` is passed.
+- `wallet.keystore` — encrypted desktop wallet key material (created by
+  `orvex-wallet.exe`).
 
 On startup the node recovers and validates the canonical chain from disk,
 rebuilds the UTXO set, and initializes the header index.

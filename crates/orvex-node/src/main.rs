@@ -10,7 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orvex_crypto::public_key_from_secret;
 use orvex_genesis::ChainParams;
-use orvex_node::p2p_loop::{P2pConfig, default_seed_peers, run_p2p_node};
+use orvex_node::p2p_loop::{
+    P2pConfig, default_seed_peers, resolve_peer_addresses, run_p2p_node,
+};
 use orvex_node::runtime::NodeRuntime;
 use orvex_primitives::{Amount, COIN, NetworkId, subsidy_at_height};
 
@@ -36,6 +38,8 @@ Defaults:
   --fee 0
   --threads 1 (0 = auto-detect all available CPU cores)
   --listen 0.0.0.0:<network default port>
+  --connect accepts host:port (DNS names and raw IP addresses)
+  --no-seeds disables default DNS seed peers and loading <data>/peers.txt
   ORVEX_PRIVKEY may be set to a 64-hex private key for send instead of --privkey/--privkey-file.";
 
 struct CliOptions {
@@ -48,7 +52,7 @@ struct CliOptions {
     amount: Option<Amount>,
     fee: Amount,
     listen: Option<SocketAddr>,
-    connect: Vec<SocketAddr>,
+    connect: Vec<String>,
     mine_to: Option<Vec<u8>>,
     threads: usize,
     no_seeds: bool,
@@ -242,11 +246,10 @@ fn parse_options(args: &[String]) -> Result<CliOptions, String> {
             }
             "--connect" => {
                 let value = take_value(args, &mut index, "--connect")?;
-                options.connect.push(
-                    value
-                        .parse::<SocketAddr>()
-                        .map_err(|_| format!("invalid --connect address: {value}"))?,
-                );
+                if value.trim().is_empty() {
+                    return Err("invalid --connect address: empty value".to_string());
+                }
+                options.connect.push(value.trim().to_owned());
             }
             "--mine-to" => {
                 let value = take_value(args, &mut index, "--mine-to")?;
@@ -437,16 +440,31 @@ fn command_run(options: &CliOptions) -> Result<(), String> {
         .listen
         .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], default_port)));
 
-    let mut connect = options.connect.clone();
+    let mut connect = Vec::new();
+
+    for peer in &options.connect {
+        let addresses = resolve_peer_addresses(peer)
+            .map_err(|error| format!("invalid --connect address {peer}: {error}"))?;
+        for address in addresses {
+            if !connect.contains(&address) {
+                connect.push(address);
+            }
+        }
+    }
 
     if !options.no_seeds {
         for seed in default_seed_peers(options.network) {
-            let address = seed
-                .parse::<SocketAddr>()
-                .map_err(|_| format!("invalid default seed peer address: {seed}"))?;
-
-            if !connect.contains(&address) {
-                connect.push(address);
+            match resolve_peer_addresses(seed) {
+                Ok(addresses) => {
+                    for address in addresses {
+                        if !connect.contains(&address) {
+                            connect.push(address);
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("warning: failed to resolve default seed peer {seed}: {error}");
+                }
             }
         }
     }
@@ -459,6 +477,7 @@ fn command_run(options: &CliOptions) -> Result<(), String> {
         data_directory: options.data.clone(),
         mine_interval: Duration::from_secs(1),
         threads: options.threads,
+        load_saved_peers: !options.no_seeds,
     };
 
     run_p2p_node(config).map_err(|error| format!("p2p node failed: {error}"))
@@ -730,9 +749,19 @@ mod tests {
     }
 
     #[test]
-    fn default_seed_peers_are_empty_for_all_networks() {
-        for network in [NetworkId::Mainnet, NetworkId::Testnet, NetworkId::Regtest] {
-            assert!(default_seed_peers(network).is_empty());
-        }
+    fn default_seed_peers_include_mainnet_dns_seed() {
+        assert_eq!(
+            default_seed_peers(NetworkId::Mainnet),
+            &["orvex-seed1.duckdns.org:9333"]
+        );
+        assert!(default_seed_peers(NetworkId::Testnet).is_empty());
+        assert!(default_seed_peers(NetworkId::Regtest).is_empty());
+    }
+
+    #[test]
+    fn connect_flag_accepts_host_and_port_strings() {
+        let options = parse(&["--connect", "orvex-seed1.duckdns.org:9333"]).unwrap();
+        assert_eq!(options.connect, vec!["orvex-seed1.duckdns.org:9333"]);
+        assert!(parse(&["--connect"]).is_err());
     }
 }

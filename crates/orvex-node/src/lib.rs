@@ -662,4 +662,4 @@ pub mod sync;
 
 pub mod p2p_loop;
 
-pub use p2p_loop::default_seed_peers;
+pub use p2p_loop::{default_seed_peers, resolve_peer_addresses};

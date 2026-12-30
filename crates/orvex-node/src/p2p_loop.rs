@@ -1,6 +1,7 @@
-use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -31,6 +32,8 @@ const PEER_DISCONNECT_SCORE: u32 = 100;
 const PEER_BAN_SCORE: u32 = 300;
 const PEER_BAN_DURATION: Duration = Duration::from_secs(10 * 60);
 const PEER_SCORE_DECAY_AFTER: Duration = Duration::from_secs(10 * 60);
+const PEERS_FILENAME: &str = "peers.txt";
+const MAX_SAVED_PEERS: usize = 256;
 
 #[derive(Debug, Clone, Copy)]
 struct PeerReputation {
@@ -61,14 +64,42 @@ struct OutboundTarget {
 
 /// Built-in default seed peers for each network.
 ///
-/// The slices are intentionally empty for now so a deployment address can be
-/// added in one place before release.
+/// Mainnet uses a DNS-resolvable seed host; raw `IP:port` strings are also
+/// accepted by [`resolve_peer_addresses`].
 pub fn default_seed_peers(network: NetworkId) -> &'static [&'static str] {
     match network {
-        NetworkId::Mainnet => &[],
+        NetworkId::Mainnet => &["orvex-seed1.duckdns.org:9333"],
         NetworkId::Testnet => &[],
         NetworkId::Regtest => &[],
     }
+}
+
+/// Resolves a `host:port` peer string with the system resolver.
+///
+/// Both DNS hostnames and raw `IP:port` strings are supported through
+/// [`ToSocketAddrs`].
+pub fn resolve_peer_addresses(peer: &str) -> Result<Vec<SocketAddr>, String> {
+    let peer = peer.trim();
+    if peer.is_empty() {
+        return Err("peer address is empty".to_owned());
+    }
+
+    let resolved = peer
+        .to_socket_addrs()
+        .map_err(|error| format!("failed to resolve peer address {peer}: {error}"))?;
+    let mut addresses = Vec::new();
+
+    for address in resolved {
+        if !addresses.contains(&address) {
+            addresses.push(address);
+        }
+    }
+
+    if addresses.is_empty() {
+        return Err(format!("peer address {peer} resolved to no addresses"));
+    }
+
+    Ok(addresses)
 }
 
 #[derive(Debug, Clone)]
@@ -80,6 +111,7 @@ pub struct P2pConfig {
     pub data_directory: PathBuf,
     pub mine_interval: Duration,
     pub threads: usize,
+    pub load_saved_peers: bool,
 }
 
 impl P2pConfig {
@@ -94,6 +126,7 @@ impl P2pConfig {
             data_directory: data_directory.into(),
             mine_interval: DEFAULT_MINE_INTERVAL,
             threads: 1,
+            load_saved_peers: true,
         }
     }
 
@@ -114,6 +147,11 @@ impl P2pConfig {
 
     pub fn with_threads(mut self, threads: usize) -> Self {
         self.threads = threads;
+        self
+    }
+
+    pub fn with_load_saved_peers(mut self, load_saved_peers: bool) -> Self {
+        self.load_saved_peers = load_saved_peers;
         self
     }
 }
@@ -175,6 +213,9 @@ pub struct P2pNode {
     next_mine_at: Instant,
     local_nonce: u64,
     peer_reputation: HashMap<IpAddr, PeerReputation>,
+    saved_peers_path: PathBuf,
+    saved_peers: BTreeSet<SocketAddr>,
+    persist_peers: bool,
 }
 
 impl P2pNode {
@@ -204,7 +245,7 @@ impl P2pNode {
         };
         let (outbound_sender, outbound_receiver) = mpsc::channel();
         let now = Instant::now();
-        let outbound_targets = config
+        let mut outbound_targets: Vec<OutboundTarget> = config
             .connect
             .iter()
             .copied()
@@ -216,6 +257,27 @@ impl P2pNode {
                 state: OutboundState::Idle,
             })
             .collect();
+        let saved_peers_path = config.data_directory.join(PEERS_FILENAME);
+        let mut saved_peers = BTreeSet::new();
+
+        if config.load_saved_peers {
+            for address in load_saved_peer_addresses(&saved_peers_path) {
+                saved_peers.insert(address);
+
+                if !outbound_targets
+                    .iter()
+                    .any(|target| target.address == address)
+                {
+                    outbound_targets.push(OutboundTarget {
+                        address,
+                        next_attempt_at: now,
+                        backoff: INITIAL_OUTBOUND_RETRY_BACKOFF,
+                        attempts: 0,
+                        state: OutboundState::Idle,
+                    });
+                }
+            }
+        }
 
         Ok(Self {
             runtime,
@@ -231,6 +293,9 @@ impl P2pNode {
             next_mine_at: Instant::now(),
             local_nonce: generate_nonce(),
             peer_reputation: HashMap::new(),
+            saved_peers_path,
+            saved_peers,
+            persist_peers: config.load_saved_peers,
         })
     }
 
@@ -516,10 +581,47 @@ impl P2pNode {
         for address in result.established_outbound {
             self.outbound_targets
                 .retain(|target| target.address != address);
+            self.persist_connected_peer(address);
         }
 
         for address in result.failed_outbound {
             self.schedule_outbound_retry(address, now);
+        }
+    }
+
+    fn persist_connected_peer(&mut self, address: SocketAddr) {
+        if !self.persist_peers || !self.saved_peers.insert(address) {
+            return;
+        }
+
+        while self.saved_peers.len() > MAX_SAVED_PEERS {
+            let Some(oldest) = self.saved_peers.iter().next().copied() else {
+                break;
+            };
+            self.saved_peers.remove(&oldest);
+        }
+
+        if let Some(parent) = self.saved_peers_path.parent()
+            && let Err(error) = fs::create_dir_all(parent)
+        {
+            eprintln!(
+                "failed to create peer storage directory {}: {error}",
+                parent.display()
+            );
+            return;
+        }
+
+        let mut contents = String::new();
+        for peer in &self.saved_peers {
+            contents.push_str(&peer.to_string());
+            contents.push('\n');
+        }
+
+        if let Err(error) = fs::write(&self.saved_peers_path, contents) {
+            eprintln!(
+                "failed to persist peer {address} to {}: {error}",
+                self.saved_peers_path.display()
+            );
         }
     }
 
@@ -716,6 +818,37 @@ pub fn run_p2p_node_with_shutdown(
     println!("peers: {}", node.peer_count());
 
     node.run_until(shutdown)
+}
+
+fn load_saved_peer_addresses(path: &Path) -> Vec<SocketAddr> {
+    let Ok(contents) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut addresses = Vec::new();
+
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+
+        let resolved = if let Ok(address) = line.parse::<SocketAddr>() {
+            vec![address]
+        } else {
+            resolve_peer_addresses(line).unwrap_or_default()
+        };
+
+        for address in resolved {
+            if addresses.len() >= MAX_SAVED_PEERS {
+                return addresses;
+            }
+            if !addresses.contains(&address) {
+                addresses.push(address);
+            }
+        }
+    }
+
+    addresses
 }
 
 fn network_name(network: NetworkId) -> &'static str {
@@ -930,6 +1063,66 @@ mod tests {
 
         assert_eq!(node.outbound_targets.first().unwrap().attempts, attempts);
         assert_eq!(node.in_flight_outbound, 0);
+
+        drop(node);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn resolve_peer_addresses_supports_ip_and_dns_hostnames() {
+        let raw = resolve_peer_addresses("127.0.0.1:9333").unwrap();
+        assert_eq!(raw, vec!["127.0.0.1:9333".parse::<SocketAddr>().unwrap()]);
+
+        let dns = resolve_peer_addresses("localhost:9333").unwrap();
+        assert!(!dns.is_empty());
+        assert!(dns.iter().all(|address| address.port() == 9333));
+        assert!(resolve_peer_addresses("  ").is_err());
+    }
+
+    #[test]
+    fn saved_peers_are_loaded_and_new_connections_are_persisted() {
+        let directory = test_directory("saved-peers");
+        fs::create_dir_all(&directory).unwrap();
+        let loaded: SocketAddr = "127.0.0.1:19444".parse().unwrap();
+        fs::write(directory.join(PEERS_FILENAME), format!("{loaded}\n")).unwrap();
+
+        let config = P2pConfig::new(NetworkId::Regtest, &directory)
+            .with_listen("127.0.0.1:0".parse().unwrap());
+        let mut node = P2pNode::bind(&config, u64::from(GENESIS_TIMESTAMP)).unwrap();
+        assert!(
+            node.outbound_targets
+                .iter()
+                .any(|target| target.address == loaded)
+        );
+
+        let connected: SocketAddr = "127.0.0.1:19445".parse().unwrap();
+        node.persist_connected_peer(connected);
+
+        let contents = fs::read_to_string(directory.join(PEERS_FILENAME)).unwrap();
+        assert!(contents.contains(&loaded.to_string()));
+        assert!(contents.contains(&connected.to_string()));
+
+        drop(node);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn saved_peers_are_ignored_when_loading_is_disabled() {
+        let directory = test_directory("saved-peers-disabled");
+        fs::create_dir_all(&directory).unwrap();
+        let loaded: SocketAddr = "127.0.0.1:19444".parse().unwrap();
+        fs::write(directory.join(PEERS_FILENAME), format!("{loaded}\n")).unwrap();
+
+        let config = P2pConfig::new(NetworkId::Regtest, &directory)
+            .with_listen("127.0.0.1:0".parse().unwrap())
+            .with_load_saved_peers(false);
+        let mut node = P2pNode::bind(&config, u64::from(GENESIS_TIMESTAMP)).unwrap();
+
+        assert!(node.outbound_targets.is_empty());
+        let connected: SocketAddr = "127.0.0.1:19445".parse().unwrap();
+        node.persist_connected_peer(connected);
+        let contents = fs::read_to_string(directory.join(PEERS_FILENAME)).unwrap();
+        assert_eq!(contents, format!("{loaded}\n"));
 
         drop(node);
         fs::remove_dir_all(directory).unwrap();
