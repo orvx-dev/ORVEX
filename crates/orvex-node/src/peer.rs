@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
+use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 use crate::network::{
@@ -54,6 +55,57 @@ impl From<NetworkError> for PeerTransportError {
     }
 }
 
+/// Logical network address of a peer.
+///
+/// Direct peers use an IP socket address. Tor hidden-service peers keep their
+/// `.onion` hostname so the SOCKS5 proxy can resolve it remotely.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PeerAddress {
+    Socket(SocketAddr),
+    Onion { host: String, port: u16 },
+}
+
+impl PeerAddress {
+    pub fn ip(&self) -> Option<IpAddr> {
+        match self {
+            Self::Socket(address) => Some(address.ip()),
+            Self::Onion { .. } => None,
+        }
+    }
+
+    pub fn port(&self) -> u16 {
+        match self {
+            Self::Socket(address) => address.port(),
+            Self::Onion { port, .. } => *port,
+        }
+    }
+
+    pub fn is_onion(&self) -> bool {
+        matches!(self, Self::Onion { .. })
+    }
+}
+
+impl From<SocketAddr> for PeerAddress {
+    fn from(address: SocketAddr) -> Self {
+        Self::Socket(address)
+    }
+}
+
+impl From<PeerAddress> for String {
+    fn from(address: PeerAddress) -> Self {
+        address.to_string()
+    }
+}
+
+impl fmt::Display for PeerAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Socket(address) => write!(f, "{address}"),
+            Self::Onion { host, port } => write!(f, "{host}:{port}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HandshakeState {
     AwaitVersion,
@@ -63,6 +115,7 @@ enum HandshakeState {
 
 pub struct PeerConnection {
     stream: TcpStream,
+    address: PeerAddress,
     handshake: PeerHandshake,
     handshake_state: HandshakeState,
     remote_version: Option<PeerVersion>,
@@ -79,6 +132,17 @@ impl PeerConnection {
         stream: TcpStream,
         local_version: PeerVersion,
     ) -> Result<Self, PeerTransportError> {
+        let address = PeerAddress::Socket(stream.peer_addr()?);
+        Self::from_stream_with_address(stream, local_version, address)
+    }
+
+    /// Wraps an already-connected stream with an explicit logical peer
+    /// address (for example an `.onion` endpoint dialed through SOCKS5).
+    pub fn from_stream_with_address(
+        stream: TcpStream,
+        local_version: PeerVersion,
+        address: PeerAddress,
+    ) -> Result<Self, PeerTransportError> {
         stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
 
@@ -90,6 +154,7 @@ impl PeerConnection {
 
         let mut peer = Self {
             stream,
+            address,
             handshake,
             handshake_state: HandshakeState::AwaitVersion,
             remote_version: None,
@@ -327,8 +392,8 @@ impl PeerConnection {
         Ok(())
     }
 
-    pub fn peer_address(&self) -> Result<SocketAddr, PeerTransportError> {
-        self.stream.peer_addr().map_err(Into::into)
+    pub fn peer_address(&self) -> Result<PeerAddress, PeerTransportError> {
+        Ok(self.address.clone())
     }
 
     pub fn local_address(&self) -> Result<SocketAddr, PeerTransportError> {

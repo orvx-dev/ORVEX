@@ -1,4 +1,4 @@
-// ORVEX Graphical Desktop Wallet (eframe / egui) v0.2.0.
+// ORVEX Graphical Desktop Wallet (eframe / egui) v0.3.0.
 // Pure Rust, standalone binary: orvex-wallet.exe.
 // No consensus rules are altered here; all chain logic calls orvex-node library APIs.
 // Zero backdoors, zero telemetry: keys are generated with OsRng and only ever
@@ -7,7 +7,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::collections::VecDeque;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -16,8 +15,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use orvex_crypto::public_key_from_secret;
-use orvex_node::P2pEvent;
 use orvex_node::p2p_loop::{P2pConfig, P2pNode};
+use orvex_node::{P2pEvent, PeerAddress};
 use orvex_node::runtime::NodeRuntime;
 use orvex_primitives::{COIN, NetworkId};
 use qrcode as qr_code;
@@ -151,6 +150,8 @@ pub struct OrvexWalletApp {
     mine_to: String,
     threads: usize,
     connect_peer: String,
+    tor_enabled: bool,
+    tor_proxy: String,
     node_running: bool,
     node_shutdown: Option<Arc<AtomicBool>>,
     node_thread: Option<thread::JoinHandle<()>>,
@@ -208,6 +209,8 @@ impl Default for OrvexWalletApp {
                 .map(|n| (n.get() / 2).max(1))
                 .unwrap_or(1),
             connect_peer: String::new(),
+            tor_enabled: false,
+            tor_proxy: "127.0.0.1:9150".to_owned(),
             node_running: false,
             node_shutdown: None,
             node_thread: None,
@@ -791,12 +794,27 @@ impl OrvexWalletApp {
                 }
             }
         };
+        let socks5_proxy = if self.tor_enabled {
+            match orvex_node::parse_socks5_proxy_address(&self.tor_proxy) {
+                Ok(proxy) => Some(proxy),
+                Err(error) => {
+                    let message = format!(
+                        "Invalid Tor SOCKS5 proxy address (expected host:port): {error}"
+                    );
+                    self.set_status(message.clone(), true);
+                    self.log(message);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let custom_peer = self.connect_peer.trim().to_owned();
-        let connect: Vec<SocketAddr> = if custom_peer.is_empty() {
+        let connect: Vec<PeerAddress> = if custom_peer.is_empty() {
             Vec::new()
         } else {
-            match orvex_node::resolve_peer_addresses(&custom_peer) {
-                Ok(addresses) => addresses,
+            match orvex_node::resolve_peer_targets(&custom_peer) {
+                Ok(targets) => targets,
                 Err(error) => {
                     let message = format!("Invalid peer address (expected host:port): {error}");
                     self.set_status(message.clone(), true);
@@ -818,7 +836,7 @@ impl OrvexWalletApp {
 
         let handle = thread::spawn(move || {
             let mut connect = connect;
-            let mut peer_labels: Vec<(SocketAddr, String)> = Vec::new();
+            let mut peer_labels: Vec<(PeerAddress, String)> = Vec::new();
 
             for address in &connect {
                 let label = if custom_peer.is_empty() {
@@ -827,16 +845,16 @@ impl OrvexWalletApp {
                     custom_peer.clone()
                 };
                 if !peer_labels.iter().any(|(known, _)| known == address) {
-                    peer_labels.push((*address, label));
+                    peer_labels.push((address.clone(), label));
                 }
             }
 
             for seed in orvex_node::default_seed_peers(network) {
-                match orvex_node::resolve_peer_addresses(seed) {
-                    Ok(addresses) => {
-                        for address in addresses {
+                match orvex_node::resolve_peer_targets(seed) {
+                    Ok(targets) => {
+                        for address in targets {
                             if !connect.contains(&address) {
-                                connect.push(address);
+                                connect.push(address.clone());
                             }
                             if !peer_labels.iter().any(|(known, _)| *known == address) {
                                 peer_labels.push((address, (*seed).to_owned()));
@@ -851,11 +869,34 @@ impl OrvexWalletApp {
                 }
             }
 
+            if socks5_proxy.is_none() && connect.iter().any(PeerAddress::is_onion) {
+                match orvex_node::detect_local_tor_socks5() {
+                    Some(proxy) => {
+                        let _ = tx.send(NodeEvent::Log(format!(
+                            "Tor SOCKS5 proxy auto-detected at {proxy}; routing .onion peers through Tor"
+                        )));
+                    }
+                    None => {
+                        let skipped: Vec<String> = connect
+                            .iter()
+                            .filter(|address| address.is_onion())
+                            .map(ToString::to_string)
+                            .collect();
+                        let _ = tx.send(NodeEvent::Log(format!(
+                            "no local Tor SOCKS5 proxy running at 127.0.0.1:9050 or 127.0.0.1:9150; skipping .onion peer(s) {}. Start Tor or enable the Tor SOCKS5 proxy toggle.",
+                            skipped.join(", ")
+                        )));
+                        connect.retain(|address| !address.is_onion());
+                    }
+                }
+            }
+
             let mut config = P2pConfig::new(network, data_dir);
             config = config.with_threads(threads);
             config = config.with_load_saved_peers(true);
+            config = config.with_socks5_proxy(socks5_proxy);
             if !connect.is_empty() {
-                config = config.with_connect(connect);
+                config = config.with_peer_targets(connect);
             }
             if let Some(ref pubkey) = mine_to {
                 config = config.with_mine_to(Some(pubkey.to_vec()));
@@ -2174,14 +2215,58 @@ impl OrvexWalletApp {
 
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("Connect Peer (host:port, optional)")
+                    egui::RichText::new("Connect Peer (host:port, optional; .onion supported)")
                         .size(12.0)
                         .color(CYAN),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut self.connect_peer)
-                        .desired_width(260.0)
-                        .hint_text("127.0.0.1:9333"),
+                        .desired_width(420.0)
+                        .hint_text("127.0.0.1:9333 or <v3-onion>.onion:9333"),
+                );
+
+                ui.add_space(10.0);
+                ui.checkbox(
+                    &mut self.tor_enabled,
+                    egui::RichText::new("Tor SOCKS5 Proxy")
+                        .size(12.0)
+                        .strong()
+                        .color(CYAN),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if Self::pill(
+                        ui,
+                        self.tor_enabled && self.tor_proxy.trim() == "127.0.0.1:9150",
+                        "Tor Browser (9150)",
+                    )
+                    .clicked()
+                    {
+                        self.tor_proxy = "127.0.0.1:9150".to_owned();
+                        self.tor_enabled = true;
+                    }
+                    if Self::pill(
+                        ui,
+                        self.tor_enabled && self.tor_proxy.trim() == "127.0.0.1:9050",
+                        "Tor Daemon (9050)",
+                    )
+                    .clicked()
+                    {
+                        self.tor_proxy = "127.0.0.1:9050".to_owned();
+                        self.tor_enabled = true;
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.tor_proxy)
+                            .desired_width(180.0)
+                            .hint_text("127.0.0.1:9150"),
+                    );
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "Routes outbound peers through Tor. .onion peers are dialed with SOCKS5 DOMAINNAME CONNECT (no local DNS lookup).",
+                    )
+                    .size(10.5)
+                    .color(TEXT_DIM),
                 );
 
                 ui.add_space(12.0);
@@ -2479,7 +2564,7 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn peer_label(peer_labels: &[(SocketAddr, String)], address: SocketAddr) -> String {
+fn peer_label(peer_labels: &[(PeerAddress, String)], address: PeerAddress) -> String {
     peer_labels
         .iter()
         .find(|(known, _)| *known == address)
@@ -2556,7 +2641,7 @@ mod tests {
     }
 
     #[test]
-    fn version_is_0_2_0() {
-        assert_eq!(VERSION, "0.2.0");
+    fn version_is_0_3_0() {
+        assert_eq!(VERSION, "0.3.0");
     }
 }

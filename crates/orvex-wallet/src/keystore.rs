@@ -1,4 +1,4 @@
-// Encrypted wallet.keystore format for ORVEX Wallet v0.2.0.
+// Encrypted wallet.keystore format for ORVEX Wallet v0.3.0.
 //
 // Layout (104 bytes):
 //   magic[8]         = b"ORVXKS02"

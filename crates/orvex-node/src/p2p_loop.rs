@@ -14,8 +14,12 @@ use orvex_primitives::{COIN, Height, NetworkId};
 
 use crate::mining::{MiningError, mine_block_with_threads, resolve_thread_count};
 use crate::network::{MessageCommand, NetworkMessage, ORVEX_PROTOCOL_VERSION, PeerVersion};
+use crate::peer::PeerAddress;
 use crate::peer_manager::{PeerManager, PeerManagerError, PeerServer};
 use crate::recovery::RecoveryError;
+use crate::socks5::{
+    LOCAL_TOR_SOCKS5_ADDRESSES, connect_via_socks5, detect_local_tor_socks5,
+};
 use crate::runtime::{MiningWork, NodeRuntime};
 use crate::sync::{
     GetHeadersPayload, HeadersPayload, MAX_HEADERS_PER_MESSAGE, SyncError, block_message,
@@ -51,15 +55,15 @@ struct PeerReputation {
 
 static NEXT_NONCE: AtomicU64 = AtomicU64::new(1);
 
-type OutboundConnectResult = Result<(SocketAddr, TcpStream), (SocketAddr, String)>;
+type OutboundConnectResult = Result<(PeerAddress, TcpStream), (PeerAddress, String)>;
 type MiningOutcome = Result<Block, String>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum P2pEvent {
-    Connected(SocketAddr),
-    Disconnected(SocketAddr),
-    ConnectionError { address: SocketAddr, error: String },
-    HandshakeError { address: SocketAddr, error: String },
+    Connected(PeerAddress),
+    Disconnected(PeerAddress),
+    ConnectionError { address: PeerAddress, error: String },
+    HandshakeError { address: PeerAddress, error: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +76,8 @@ enum OutboundState {
 
 #[derive(Debug)]
 struct OutboundTarget {
-    address: SocketAddr,
+    address: PeerAddress,
+    proxy: Option<SocketAddr>,
     next_attempt_at: Instant,
     backoff: Duration,
     attempts: u32,
@@ -81,24 +86,86 @@ struct OutboundTarget {
 
 /// Built-in default seed peers for each network.
 ///
-/// Mainnet uses a DNS-resolvable seed host; raw `IP:port` strings are also
-/// accepted by [`resolve_peer_addresses`].
+/// Mainnet uses a Tor hidden-service seed and a DNS-resolvable seed host; raw
+/// `IP:port` strings are also accepted by [`resolve_peer_addresses`]. `.onion`
+/// peers are never resolved locally and are dialed through a Tor SOCKS5 proxy.
 pub fn default_seed_peers(network: NetworkId) -> &'static [&'static str] {
     match network {
-        NetworkId::Mainnet => &["orvex-seed1.duckdns.org:9333"],
+        NetworkId::Mainnet => &[
+            "beis362acmil3gnly77rjrb2duvcyblb6kgc2a5sd2piyirujlda2xyd.onion:9333",
+            "orvex-seed1.duckdns.org:9333",
+        ],
         NetworkId::Testnet => &[],
         NetworkId::Regtest => &[],
     }
 }
 
+/// Returns true when `host` is a Tor `.onion` hostname.
+pub fn is_onion_host(host: &str) -> bool {
+    let host = host.trim();
+    host.len() > ".onion".len()
+        && host
+            .to_ascii_lowercase()
+            .strip_suffix(".onion")
+            .is_some_and(|name| !name.is_empty())
+}
+
+fn parse_onion_peer(peer: &str) -> Result<Option<PeerAddress>, String> {
+    let trimmed = peer.trim();
+    if trimmed.contains('[') {
+        return Ok(None);
+    }
+
+    if !trimmed.contains(':') {
+        if is_onion_host(trimmed) {
+            return Err(format!(
+                "invalid .onion peer address {trimmed}: expected host:port"
+            ));
+        }
+        return Ok(None);
+    }
+
+    let Some((host, port)) = trimmed.rsplit_once(':') else {
+        return Ok(None);
+    };
+
+    if !is_onion_host(host) {
+        return Ok(None);
+    }
+
+    let host = host.to_ascii_lowercase();
+    if host.len() > usize::from(u8::MAX)
+        || host
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte == 0)
+    {
+        return Err(format!("invalid .onion peer address {trimmed}"));
+    }
+
+    let port = port
+        .parse::<u16>()
+        .map_err(|_| format!("invalid .onion peer port in {trimmed}"))?;
+    if port == 0 {
+        return Err(format!("invalid .onion peer port in {trimmed}: port 0"));
+    }
+
+    Ok(Some(PeerAddress::Onion { host, port }))
+}
+
 /// Resolves a `host:port` peer string with the system resolver.
 ///
 /// Both DNS hostnames and raw `IP:port` strings are supported through
-/// [`ToSocketAddrs`].
+/// [`ToSocketAddrs`]. `.onion` hostnames are rejected here because they must
+/// be resolved remotely through Tor via [`resolve_peer_targets`].
 pub fn resolve_peer_addresses(peer: &str) -> Result<Vec<SocketAddr>, String> {
     let peer = peer.trim();
     if peer.is_empty() {
         return Err("peer address is empty".to_owned());
+    }
+    if peer.to_ascii_lowercase().contains(".onion") {
+        return Err(format!(
+            ".onion peer {peer} must be routed through Tor SOCKS5; use resolve_peer_targets"
+        ));
     }
 
     let resolved = peer
@@ -119,10 +186,46 @@ pub fn resolve_peer_addresses(peer: &str) -> Result<Vec<SocketAddr>, String> {
     Ok(addresses)
 }
 
+/// Resolves a peer string into one or more logical [`PeerAddress`] values.
+///
+/// `.onion` hostnames are kept as [`PeerAddress::Onion`] without performing
+/// any local DNS lookup, so they can be passed to a SOCKS5 proxy using
+/// DOMAINNAME CONNECT. All other hostnames use the system resolver.
+pub fn resolve_peer_targets(peer: &str) -> Result<Vec<PeerAddress>, String> {
+    let peer = peer.trim();
+    if peer.is_empty() {
+        return Err("peer address is empty".to_owned());
+    }
+
+    if let Some(onion) = parse_onion_peer(peer)? {
+        return Ok(vec![onion]);
+    }
+
+    resolve_peer_addresses(peer)
+        .map(|addresses| addresses.into_iter().map(PeerAddress::Socket).collect())
+}
+
+/// Chooses the outbound route for a peer.
+///
+/// An explicit SOCKS5 proxy (for example `--socks5`) routes every outbound
+/// peer. Without an explicit proxy, only `.onion` peers use an auto-detected
+/// local Tor proxy; if none is available the `.onion` peer is skipped.
+fn route_outbound_target(
+    address: &PeerAddress,
+    explicit_proxy: Option<SocketAddr>,
+    auto_proxy: Option<SocketAddr>,
+) -> Option<Option<SocketAddr>> {
+    match address {
+        PeerAddress::Onion { .. } => explicit_proxy.or(auto_proxy).map(Some),
+        PeerAddress::Socket(_) => Some(explicit_proxy),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct P2pConfig {
     pub listen: SocketAddr,
-    pub connect: Vec<SocketAddr>,
+    pub connect: Vec<PeerAddress>,
+    pub socks5_proxy: Option<SocketAddr>,
     pub mine_to: Option<Vec<u8>>,
     pub network: NetworkId,
     pub data_directory: PathBuf,
@@ -138,6 +241,7 @@ impl P2pConfig {
         Self {
             listen: SocketAddr::from(([0, 0, 0, 0], params.default_port)),
             connect: Vec::new(),
+            socks5_proxy: None,
             mine_to: None,
             network,
             data_directory: data_directory.into(),
@@ -153,7 +257,18 @@ impl P2pConfig {
     }
 
     pub fn with_connect(mut self, connect: Vec<SocketAddr>) -> Self {
+        self.connect
+            .extend(connect.into_iter().map(PeerAddress::Socket));
+        self
+    }
+
+    pub fn with_peer_targets(mut self, connect: Vec<PeerAddress>) -> Self {
         self.connect = connect;
+        self
+    }
+
+    pub fn with_socks5_proxy(mut self, proxy: Option<SocketAddr>) -> Self {
+        self.socks5_proxy = proxy;
         self
     }
 
@@ -231,7 +346,7 @@ pub struct P2pNode {
     local_nonce: u64,
     peer_reputation: HashMap<IpAddr, PeerReputation>,
     saved_peers_path: PathBuf,
-    saved_peers: BTreeSet<SocketAddr>,
+    saved_peers: BTreeSet<PeerAddress>,
     persist_peers: bool,
     events: VecDeque<P2pEvent>,
     mining_sender: Sender<MiningOutcome>,
@@ -274,36 +389,51 @@ impl P2pNode {
         let (outbound_sender, outbound_receiver) = mpsc::channel();
         let (mining_sender, mining_receiver) = mpsc::channel();
         let now = Instant::now();
-        let mut outbound_targets: Vec<OutboundTarget> = config
-            .connect
-            .iter()
-            .copied()
-            .map(|address| OutboundTarget {
-                address,
-                next_attempt_at: now,
-                backoff: INITIAL_OUTBOUND_RETRY_BACKOFF,
-                attempts: 0,
-                state: OutboundState::Idle,
-            })
-            .collect();
+        let mut candidate_targets: Vec<PeerAddress> = Vec::new();
+
+        for address in &config.connect {
+            if !candidate_targets.contains(address) {
+                candidate_targets.push(address.clone());
+            }
+        }
+
         let saved_peers_path = config.data_directory.join(PEERS_FILENAME);
         let mut saved_peers = BTreeSet::new();
 
         if config.load_saved_peers {
-            for address in load_saved_peer_addresses(&saved_peers_path) {
-                saved_peers.insert(address);
+            for address in load_saved_peer_targets(&saved_peers_path) {
+                saved_peers.insert(address.clone());
 
-                if !outbound_targets
-                    .iter()
-                    .any(|target| target.address == address)
-                {
-                    outbound_targets.push(OutboundTarget {
-                        address,
-                        next_attempt_at: now,
-                        backoff: INITIAL_OUTBOUND_RETRY_BACKOFF,
-                        attempts: 0,
-                        state: OutboundState::Idle,
-                    });
+                if !candidate_targets.contains(&address) {
+                    candidate_targets.push(address);
+                }
+            }
+        }
+
+        let explicit_proxy = config.socks5_proxy;
+        let has_onion_target = candidate_targets.iter().any(PeerAddress::is_onion);
+        let auto_proxy = if explicit_proxy.is_none() && has_onion_target {
+            detect_local_tor_socks5()
+        } else {
+            None
+        };
+        let mut outbound_targets = Vec::new();
+
+        for address in candidate_targets {
+            match route_outbound_target(&address, explicit_proxy, auto_proxy) {
+                Some(proxy) => outbound_targets.push(OutboundTarget {
+                    address,
+                    proxy,
+                    next_attempt_at: now,
+                    backoff: INITIAL_OUTBOUND_RETRY_BACKOFF,
+                    attempts: 0,
+                    state: OutboundState::Idle,
+                }),
+                None => {
+                    eprintln!(
+                        "warning: skipping .onion peer {address}: no local Tor SOCKS5 proxy is running at {} or {}; start Tor or pass --socks5 <host:port>",
+                        LOCAL_TOR_SOCKS5_ADDRESSES[0], LOCAL_TOR_SOCKS5_ADDRESSES[1]
+                    );
                 }
             }
         }
@@ -349,7 +479,7 @@ impl P2pNode {
         self.manager.peer_count()
     }
 
-    pub fn peer_addresses(&self) -> Vec<SocketAddr> {
+    pub fn peer_addresses(&self) -> Vec<PeerAddress> {
         self.manager.peer_addresses().unwrap_or_default()
     }
 
@@ -511,7 +641,7 @@ impl P2pNode {
         }
     }
 
-    fn schedule_outbound_retry(&mut self, address: SocketAddr, now: Instant) {
+    fn schedule_outbound_retry(&mut self, address: PeerAddress, now: Instant) {
         if let Some(target) = self
             .outbound_targets
             .iter_mut()
@@ -533,6 +663,7 @@ impl P2pNode {
 
             self.outbound_targets.push(OutboundTarget {
                 address,
+                proxy: None,
                 next_attempt_at: now
                     .checked_add(INITIAL_OUTBOUND_RETRY_BACKOFF)
                     .unwrap_or(now),
@@ -549,7 +680,9 @@ impl P2pNode {
 
             match result {
                 Ok((address, stream)) => {
-                    if self.is_banned(address.ip(), Instant::now()) {
+                    if let Some(ip) = address.ip()
+                        && self.is_banned(ip, Instant::now())
+                    {
                         drop(stream);
                         self.schedule_outbound_retry(address, Instant::now());
                         continue;
@@ -567,17 +700,20 @@ impl P2pNode {
 
                     if let Err(error) =
                         self.manager
-                            .add_outbound_stream(stream, version, Instant::now(), address)
+                            .add_outbound_stream(stream, version, Instant::now(), address.clone())
                     {
                         self.push_event(P2pEvent::HandshakeError {
-                            address,
+                            address: address.clone(),
                             error: error.to_string(),
                         });
                         self.schedule_outbound_retry(address, Instant::now());
                     }
                 }
                 Err((address, error)) => {
-                    self.push_event(P2pEvent::ConnectionError { address, error });
+                    self.push_event(P2pEvent::ConnectionError {
+                        address: address.clone(),
+                        error,
+                    });
                     self.schedule_outbound_retry(address, Instant::now());
                 }
             }
@@ -619,7 +755,9 @@ impl P2pNode {
         let mut addresses_to_connect = Vec::new();
 
         for target in &mut self.outbound_targets {
-            if let Some(until) = banned_ips.get(&target.address.ip()) {
+            if let Some(ip) = target.address.ip()
+                && let Some(until) = banned_ips.get(&ip)
+            {
                 target.next_attempt_at = *until;
                 continue;
             }
@@ -635,17 +773,15 @@ impl P2pNode {
             target.state = OutboundState::Connecting;
             available_pending -= 1;
             available_in_flight -= 1;
-            addresses_to_connect.push(target.address);
+            addresses_to_connect.push((target.address.clone(), target.proxy));
         }
 
-        for address in addresses_to_connect {
+        for (address, proxy) in addresses_to_connect {
             self.in_flight_outbound += 1;
             let sender = self.outbound_sender.clone();
 
             thread::spawn(move || {
-                let result = TcpStream::connect_timeout(&address, HANDSHAKE_TIMEOUT)
-                    .map(|stream| (address, stream))
-                    .map_err(|error| (address, error.to_string()));
+                let result = dial_outbound_peer(&address, proxy);
                 let _ = sender.send(result);
             });
         }
@@ -706,20 +842,20 @@ impl P2pNode {
 
         for address in result.failed_outbound {
             self.push_event(P2pEvent::HandshakeError {
-                address,
+                address: address.clone(),
                 error: "handshake failed or timed out".to_owned(),
             });
             self.schedule_outbound_retry(address, now);
         }
     }
 
-    fn persist_connected_peer(&mut self, address: SocketAddr) {
-        if !self.persist_peers || !self.saved_peers.insert(address) {
+    fn persist_connected_peer(&mut self, address: PeerAddress) {
+        if !self.persist_peers || !self.saved_peers.insert(address.clone()) {
             return;
         }
 
         while self.saved_peers.len() > MAX_SAVED_PEERS {
-            let Some(oldest) = self.saved_peers.iter().next().copied() else {
+            let Some(oldest) = self.saved_peers.iter().next().cloned() else {
                 break;
             };
             self.saved_peers.remove(&oldest);
@@ -775,17 +911,16 @@ impl P2pNode {
                     Ok(outcome) => outcome,
                     Err(_) => {
                         let now = Instant::now();
-                        let Some(ip) = self
-                            .manager
-                            .peer_address(peer_index)
-                            .ok()
-                            .map(|address| address.ip())
-                        else {
+                        let Ok(address) = self.manager.peer_address(peer_index) else {
                             failed.push(peer_index);
                             break;
                         };
+                        let should_disconnect = match address.ip() {
+                            Some(ip) => self.record_invalid_message(ip, now),
+                            None => true,
+                        };
 
-                        if self.record_invalid_message(ip, now) {
+                        if should_disconnect {
                             failed.push(peer_index);
                             break;
                         }
@@ -851,7 +986,9 @@ impl P2pNode {
         let addresses = self.manager.peer_addresses().unwrap_or_default();
 
         for (peer_index, address) in addresses.iter().enumerate() {
-            if self.is_banned(address.ip(), now) {
+            if let Some(ip) = address.ip()
+                && self.is_banned(ip, now)
+            {
                 failed.push(peer_index);
             }
         }
@@ -859,9 +996,9 @@ impl P2pNode {
         failed.sort_unstable();
         failed.dedup();
 
-        let removed: Vec<SocketAddr> = failed
+        let removed: Vec<PeerAddress> = failed
             .iter()
-            .filter_map(|peer_index| addresses.get(*peer_index).copied())
+            .filter_map(|peer_index| addresses.get(*peer_index).cloned())
             .collect();
 
         for peer_index in failed.drain(..).rev() {
@@ -1008,7 +1145,7 @@ pub fn run_p2p_node_with_shutdown(
     node.run_until(shutdown)
 }
 
-fn load_saved_peer_addresses(path: &Path) -> Vec<SocketAddr> {
+fn load_saved_peer_targets(path: &Path) -> Vec<PeerAddress> {
     let Ok(contents) = fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -1020,11 +1157,7 @@ fn load_saved_peer_addresses(path: &Path) -> Vec<SocketAddr> {
             continue;
         }
 
-        let resolved = if let Ok(address) = line.parse::<SocketAddr>() {
-            vec![address]
-        } else {
-            resolve_peer_addresses(line).unwrap_or_default()
-        };
+        let resolved = resolve_peer_targets(line).unwrap_or_default();
 
         for address in resolved {
             if addresses.len() >= MAX_SAVED_PEERS {
@@ -1037,6 +1170,34 @@ fn load_saved_peer_addresses(path: &Path) -> Vec<SocketAddr> {
     }
 
     addresses
+}
+
+fn dial_outbound_peer(
+    address: &PeerAddress,
+    proxy: Option<SocketAddr>,
+) -> OutboundConnectResult {
+    match (address, proxy) {
+        (PeerAddress::Onion { host, port }, Some(proxy)) => {
+            connect_via_socks5(proxy, host, *port, HANDSHAKE_TIMEOUT)
+                .map(|stream| (address.clone(), stream))
+                .map_err(|error| (address.clone(), error.to_string()))
+        }
+        (PeerAddress::Socket(socket), Some(proxy)) => {
+            let host = socket.ip().to_string();
+            connect_via_socks5(proxy, &host, socket.port(), HANDSHAKE_TIMEOUT)
+                .map(|stream| (address.clone(), stream))
+                .map_err(|error| (address.clone(), error.to_string()))
+        }
+        (PeerAddress::Socket(socket), None) => {
+            TcpStream::connect_timeout(socket, HANDSHAKE_TIMEOUT)
+                .map(|stream| (address.clone(), stream))
+                .map_err(|error| (address.clone(), error.to_string()))
+        }
+        (PeerAddress::Onion { .. }, None) => Err((
+            address.clone(),
+            "missing SOCKS5 proxy for .onion peer".to_owned(),
+        )),
+    }
 }
 
 fn network_name(network: NetworkId) -> &'static str {
@@ -1111,6 +1272,7 @@ mod tests {
     use orvex_crypto::public_key_from_secret;
     use orvex_genesis::GENESIS_TIMESTAMP;
     use std::fs;
+    use std::io::{Read, Write};
     use std::net::TcpListener;
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -1312,7 +1474,7 @@ mod tests {
 
             for event in high.drain_events() {
                 if let P2pEvent::Connected(address) = event {
-                    assert_eq!(address, low_address);
+                    assert_eq!(address, PeerAddress::Socket(low_address));
                     high_saw_connection = true;
                 }
             }
@@ -1362,6 +1524,111 @@ mod tests {
     }
 
     #[test]
+    fn resolve_peer_targets_keeps_onion_without_local_dns() {
+        let onion = "beis362acmil3gnly77rjrb2duvcyblb6kgc2a5sd2piyirujlda2xyd.onion";
+        let targets = resolve_peer_targets(&format!("{onion}:9333")).unwrap();
+        assert_eq!(
+            targets,
+            vec![PeerAddress::Onion {
+                host: onion.to_owned(),
+                port: 9333,
+            }]
+        );
+        assert!(parse_onion_peer(&format!("{onion}:9333"))
+            .unwrap()
+            .unwrap()
+            .is_onion());
+        assert!(resolve_peer_addresses(&format!("{onion}:9333")).is_err());
+        assert!(resolve_peer_targets(onion).is_err());
+        assert!(resolve_peer_targets(&format!("{onion}:0")).is_err());
+        assert!(resolve_peer_targets(&format!("{onion}:abc")).is_err());
+    }
+
+    #[test]
+    fn onion_targets_route_only_through_explicit_or_auto_socks5() {
+        let proxy: SocketAddr = "127.0.0.1:9050".parse().unwrap();
+        let direct: SocketAddr = "127.0.0.1:9333".parse().unwrap();
+        let onion = PeerAddress::Onion {
+            host: "example.onion".to_owned(),
+            port: 9333,
+        };
+        let socket = PeerAddress::Socket(direct);
+
+        assert_eq!(route_outbound_target(&onion, Some(proxy), None), Some(Some(proxy)));
+        assert_eq!(route_outbound_target(&onion, None, Some(proxy)), Some(Some(proxy)));
+        assert_eq!(route_outbound_target(&onion, None, None), None);
+        assert_eq!(route_outbound_target(&socket, Some(proxy), None), Some(Some(proxy)));
+        assert_eq!(route_outbound_target(&socket, None, Some(proxy)), Some(None));
+    }
+
+    #[test]
+    fn onion_peer_routes_through_socks5_domain_connect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_address = listener.local_addr().unwrap();
+        let (request_tx, request_rx) = mpsc::channel();
+        let onion_host = "beis362acmil3gnly77rjrb2duvcyblb6kgc2a5sd2piyirujlda2xyd.onion";
+        let expected_host = onion_host.to_owned();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut greeting = [0u8; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting, [0x05, 0x01, 0x00]);
+            stream.write_all(&[0x05, 0x00]).unwrap();
+
+            let mut header = [0u8; 5];
+            stream.read_exact(&mut header).unwrap();
+            assert_eq!(header[0], 0x05);
+            assert_eq!(header[1], 0x01);
+            assert_eq!(header[3], 0x03);
+            let mut host = vec![0u8; usize::from(header[4])];
+            stream.read_exact(&mut host).unwrap();
+            let mut port = [0u8; 2];
+            stream.read_exact(&mut port).unwrap();
+            let _ = request_tx.send((
+                String::from_utf8(host).unwrap(),
+                u16::from_be_bytes(port),
+            ));
+            stream
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .unwrap();
+            thread::sleep(Duration::from_millis(100));
+        });
+
+        let directory = test_directory("onion-socks5");
+        let onion = PeerAddress::Onion {
+            host: onion_host.to_owned(),
+            port: 9333,
+        };
+        let config = P2pConfig::new(NetworkId::Regtest, &directory)
+            .with_listen("127.0.0.1:0".parse().unwrap())
+            .with_load_saved_peers(false)
+            .with_peer_targets(vec![onion])
+            .with_socks5_proxy(Some(proxy_address));
+        let mut node = P2pNode::bind(&config, u64::from(GENESIS_TIMESTAMP)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut observed = None;
+
+        while Instant::now() < deadline {
+            node.poll_once(u64::from(GENESIS_TIMESTAMP)).unwrap();
+            if let Ok(request) = request_rx.try_recv() {
+                observed = Some(request);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            observed,
+            Some((expected_host, 9333)),
+            "onion peer was not routed through the SOCKS5 proxy"
+        );
+        drop(node);
+        server.join().unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn saved_peers_are_loaded_and_new_connections_are_persisted() {
         let directory = test_directory("saved-peers");
         fs::create_dir_all(&directory).unwrap();
@@ -1374,11 +1641,11 @@ mod tests {
         assert!(
             node.outbound_targets
                 .iter()
-                .any(|target| target.address == loaded)
+                .any(|target| target.address == PeerAddress::Socket(loaded))
         );
 
         let connected: SocketAddr = "127.0.0.1:19445".parse().unwrap();
-        node.persist_connected_peer(connected);
+        node.persist_connected_peer(PeerAddress::Socket(connected));
 
         let contents = fs::read_to_string(directory.join(PEERS_FILENAME)).unwrap();
         assert!(contents.contains(&loaded.to_string()));
@@ -1402,7 +1669,7 @@ mod tests {
 
         assert!(node.outbound_targets.is_empty());
         let connected: SocketAddr = "127.0.0.1:19445".parse().unwrap();
-        node.persist_connected_peer(connected);
+        node.persist_connected_peer(PeerAddress::Socket(connected));
         let contents = fs::read_to_string(directory.join(PEERS_FILENAME)).unwrap();
         assert_eq!(contents, format!("{loaded}\n"));
 

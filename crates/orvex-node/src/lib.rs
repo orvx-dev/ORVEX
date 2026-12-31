@@ -662,4 +662,12 @@ pub mod sync;
 
 pub mod p2p_loop;
 
-pub use p2p_loop::{P2pEvent, default_seed_peers, resolve_peer_addresses};
+pub mod socks5;
+
+pub use peer::PeerAddress;
+pub use p2p_loop::{
+    P2pEvent, default_seed_peers, is_onion_host, resolve_peer_addresses, resolve_peer_targets,
+};
+pub use socks5::{
+    LOCAL_TOR_SOCKS5_ADDRESSES, detect_local_tor_socks5, parse_socks5_proxy_address,
+};

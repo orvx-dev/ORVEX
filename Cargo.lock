@@ -2389,7 +2389,7 @@ dependencies = [
 
 [[package]]
 name = "orvex-block"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "orvex-primitives",
  "orvex-transaction",
@@ -2398,7 +2398,7 @@ dependencies = [
 
 [[package]]
 name = "orvex-consensus"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "num-bigint",
  "num-traits",
@@ -2409,14 +2409,14 @@ dependencies = [
 
 [[package]]
 name = "orvex-crypto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "secp256k1",
 ]
 
 [[package]]
 name = "orvex-genesis"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "orvex-block",
  "orvex-consensus",
@@ -2426,7 +2426,7 @@ dependencies = [
 
 [[package]]
 name = "orvex-node"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "num-bigint",
  "orvex-block",
@@ -2440,11 +2440,11 @@ dependencies = [
 
 [[package]]
 name = "orvex-primitives"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "orvex-transaction"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "orvex-primitives",
  "sha2",
@@ -2452,7 +2452,7 @@ dependencies = [
 
 [[package]]
 name = "orvex-wallet"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "eframe",

@@ -3,7 +3,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 use crate::network::{NetworkMessage, PeerVersion};
-use crate::peer::{PeerConnection, PeerTransportError};
+use crate::peer::{PeerAddress, PeerConnection, PeerTransportError};
 
 pub const MAX_PENDING_HANDSHAKES: usize = 64;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -88,10 +88,10 @@ fn listener_address(listener: &TcpListener) -> Result<SocketAddr, PeerManagerErr
     listener.local_addr().map_err(Into::into)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum PendingOrigin {
     Inbound,
-    Outbound(SocketAddr),
+    Outbound(PeerAddress),
 }
 
 struct PendingHandshake {
@@ -103,8 +103,8 @@ struct PendingHandshake {
 #[derive(Debug, Default)]
 pub struct PendingPoll {
     pub newly_established: Vec<usize>,
-    pub established_outbound: Vec<SocketAddr>,
-    pub failed_outbound: Vec<SocketAddr>,
+    pub established_outbound: Vec<PeerAddress>,
+    pub failed_outbound: Vec<PeerAddress>,
 }
 
 pub struct PeerManager {
@@ -203,7 +203,7 @@ impl PeerManager {
         local_version: PeerVersion,
         now: Instant,
     ) -> Result<(), PeerManagerError> {
-        self.add_stream(stream, local_version, now, PendingOrigin::Inbound)
+        self.add_stream(stream, local_version, now, PendingOrigin::Inbound, None)
     }
 
     pub fn add_outbound_stream(
@@ -211,13 +211,15 @@ impl PeerManager {
         stream: TcpStream,
         local_version: PeerVersion,
         now: Instant,
-        address: SocketAddr,
+        address: PeerAddress,
     ) -> Result<(), PeerManagerError> {
+        let logical_address = address.clone();
         self.add_stream(
             stream,
             local_version,
             now,
             PendingOrigin::Outbound(address),
+            Some(logical_address),
         )
     }
 
@@ -227,6 +229,7 @@ impl PeerManager {
         local_version: PeerVersion,
         now: Instant,
         origin: PendingOrigin,
+        address: Option<PeerAddress>,
     ) -> Result<(), PeerManagerError> {
         if self.is_full() {
             return Err(PeerManagerError::PeerLimitReached);
@@ -236,7 +239,12 @@ impl PeerManager {
             return Err(PeerManagerError::PendingLimitReached);
         }
 
-        let peer = PeerConnection::from_stream(stream, local_version)?;
+        let peer = match address {
+            Some(address) => {
+                PeerConnection::from_stream_with_address(stream, local_version, address)?
+            }
+            None => PeerConnection::from_stream(stream, local_version)?,
+        };
         let deadline = now.checked_add(self.handshake_timeout).unwrap_or(now);
 
         self.pending.push(PendingHandshake {
@@ -255,10 +263,11 @@ impl PeerManager {
         let mut result = PendingPoll::default();
 
         for mut pending in pending {
-            let outbound_address = match pending.origin {
+            let outbound_address = match &pending.origin {
                 PendingOrigin::Inbound => None,
-                PendingOrigin::Outbound(address) => Some(address),
+                PendingOrigin::Outbound(address) => Some(address.clone()),
             };
+
 
             if now >= pending.deadline {
                 if let Some(address) = outbound_address {
@@ -371,7 +380,7 @@ impl PeerManager {
         failed
     }
 
-    pub fn peer_addresses(&self) -> Result<Vec<SocketAddr>, PeerManagerError> {
+    pub fn peer_addresses(&self) -> Result<Vec<PeerAddress>, PeerManagerError> {
         self.peers
             .iter()
             .map(PeerConnection::peer_address)
@@ -379,7 +388,7 @@ impl PeerManager {
             .map_err(Into::into)
     }
 
-    pub fn peer_address(&self, peer_index: usize) -> Result<SocketAddr, PeerManagerError> {
+    pub fn peer_address(&self, peer_index: usize) -> Result<PeerAddress, PeerManagerError> {
         self.peers
             .get(peer_index)
             .ok_or(PeerManagerError::InvalidPeerIndex)?
@@ -524,10 +533,11 @@ mod tests {
         let mut manager = PeerManager::with_handshake_timeout(2, Duration::from_secs(1));
         let (server, _client) = stream_pair();
         let address: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let logical_address = PeerAddress::Socket(address);
         let started = Instant::now();
 
         manager
-            .add_outbound_stream(server, version(), started, address)
+            .add_outbound_stream(server, version(), started, logical_address.clone())
             .unwrap();
 
         // Closing the remote side makes the non-blocking handshake fail.
@@ -543,7 +553,7 @@ mod tests {
             let _ = manager.poll_pending(started);
         }
 
-        assert_eq!(failed, vec![address]);
+        assert_eq!(failed, vec![logical_address]);
         assert_eq!(manager.pending_count(), 0);
         assert_eq!(manager.peer_count(), 0);
     }

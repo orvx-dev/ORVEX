@@ -125,15 +125,20 @@ Verify the binaries:
   generated locally with OS entropy and never leave the machine.
 - A dashboard with address, balance, QR code card, and send flow.
 - Local node and CPU miner controls, including thread selection, a custom peer
-  field, and a live node/miner log.
+  field, a Tor SOCKS5 proxy toggle (Tor Browser `127.0.0.1:9150`, Tor daemon
+  `127.0.0.1:9050`, or a custom proxy), and a live node/miner log.
 - A configurable data folder (defaults to `mainnet-data` beside the executable,
   falling back to `%APPDATA%\ORVEX\mainnet-data`).
 
-The wallet connects outbound to the built-in DNS seed peers for the selected
-network (Mainnet uses `orvex-seed1.duckdns.org:9333`) plus any custom peer you
-enter. Successfully connected peers are remembered in `<data_dir>/peers.txt`.
-The wallet never changes consensus rules; it runs the same `orvex-node`
-validation and networking stack as the CLI.
+The wallet connects outbound to the built-in seed peers for the selected
+network (Mainnet uses the `.onion` seed
+`beis362acmil3gnly77rjrb2duvcyblb6kgc2a5sd2piyirujlda2xyd.onion:9333` and the
+DNS seed `orvex-seed1.duckdns.org:9333`) plus any custom peer you enter.
+`.onion` peers are dialed through SOCKS5 using DOMAINNAME CONNECT, so their
+hostnames are resolved remotely by Tor without local DNS lookups. Successfully
+connected peers are remembered in `<data_dir>/peers.txt`. The wallet never
+changes consensus rules; it runs the same `orvex-node` validation and
+networking stack as the CLI.
 
 ## CLI usage
 
@@ -143,7 +148,7 @@ orvex-node status [--network mainnet|testnet|regtest] [--data <path>]
 orvex-node mine --pubkey <66-hex> [--blocks <n>] [--network mainnet|testnet|regtest] [--data <path>]
 orvex-node balance --pubkey <66-hex> [--network mainnet|testnet|regtest] [--data <path>]
 orvex-node send (--privkey <64-hex> | --privkey-file <path>) --to <66-hex> --amount <satoshis> [--fee <satoshis>] [--network mainnet|testnet|regtest] [--data <path>]
-orvex-node run [--listen <addr>] [--connect <host:port>]... [--mine-to <66-hex>] [--threads <n>] [--no-seeds] [--network mainnet|testnet|regtest] [--data <path>]
+orvex-node run [--listen <addr>] [--connect <host:port>]... [--socks5 <host:port>] [--mine-to <66-hex>] [--threads <n>] [--no-seeds] [--network mainnet|testnet|regtest] [--data <path>]
 ```
 
 Defaults:
@@ -155,8 +160,14 @@ Defaults:
 - `--threads 1` (`0` auto-detects all available CPU cores)
 - `--listen 0.0.0.0:<network default port>`
 - `--connect` may be supplied more than once and accepts `host:port` strings
-  (DNS hostnames or raw `IP:port` addresses).
-- Mainnet enables DNS seed discovery by default (`orvex-seed1.duckdns.org:9333`).
+  (DNS hostnames, raw `IP:port` addresses, or `.onion` hidden-service hosts).
+- `--socks5 <host:port>` routes outbound peer connections through a SOCKS5 proxy
+  (RFC 1928 NO AUTH + DOMAINNAME CONNECT), such as Tor at `127.0.0.1:9050` or
+  Tor Browser at `127.0.0.1:9150`.
+- Mainnet enables seed discovery by default (`beis362acmil3gnly77rjrb2duvcyblb6kgc2a5sd2piyirujlda2xyd.onion:9333`
+  and `orvex-seed1.duckdns.org:9333`). If `--socks5` is not set, `.onion` peers
+  auto-detect a local Tor SOCKS5 proxy at `127.0.0.1:9050` or `127.0.0.1:9150`
+  and are skipped with a clear hint when no proxy is running.
   `--no-seeds` disables default seed peers and saved peer loading.
 
 Amounts accepted by `--amount` and `--fee` are integer satoshis. Public keys
@@ -274,23 +285,44 @@ provided, the node mines continuously at its configured interval and broadcasts
 each new block. Use `--threads <n>` to control CPU mining threads (`0` uses all
 available cores).
 
-### DNS seed discovery and saved peers
+### DNS, Tor `.onion` seed discovery, and saved peers
 
-On Mainnet the node bootstraps from the DNS seed
-`orvex-seed1.duckdns.org:9333`. Seed and `--connect` peer strings are resolved
-with the operating system resolver (`std::net::ToSocketAddrs`), so both DNS
-hostnames and raw `IP:port` addresses work. A failed DNS seed lookup prints a
-warning and does not prevent the node from starting.
+On Mainnet the node bootstraps from both the Tor hidden-service seed
+`beis362acmil3gnly77rjrb2duvcyblb6kgc2a5sd2piyirujlda2xyd.onion:9333` and the
+DNS seed `orvex-seed1.duckdns.org:9333`. Non-onion seed and `--connect` peer
+strings are resolved with the operating system resolver
+(`std::net::ToSocketAddrs`), so DNS hostnames and raw `IP:port` addresses work.
+`.onion` hostnames are never resolved locally; they are sent through a SOCKS5
+proxy using RFC 1928 NO AUTH and DOMAINNAME (0x03) CONNECT so Tor resolves them
+remotely without DNS leaks. A failed DNS seed lookup prints a warning and does
+not prevent the node from starting.
+
+Use `--socks5 <host:port>` to route outbound peer connections through Tor (or
+any RFC 1928 SOCKS5 proxy). Without `--socks5`, `.onion` peers automatically use
+a local Tor SOCKS5 proxy at `127.0.0.1:9050` (Tor daemon) or `127.0.0.1:9150`
+(Tor Browser) when one is running. If no local Tor proxy is available, `.onion`
+peers are skipped gracefully with a clear log hint while direct/DNS peers keep
+working.
 
 Successfully connected outbound peers are persisted to
-`<data_dir>/peers.txt` and loaded automatically on later runs. Pass
-`--no-seeds` to disable both default seed peers and saved peer loading when
-running isolated or private networks.
+`<data_dir>/peers.txt` (including `.onion` endpoints) and loaded automatically
+on later runs. Pass `--no-seeds` to disable both default seed peers and saved
+peer loading when running isolated or private networks.
 
-Example Mainnet node using the default DNS seed:
+Example Mainnet node using the default seed peers (Tor `.onion` + DNS):
 
 ```bash
 orvex-node run --network mainnet --data ./mainnet-data --mine-to <66-hex> --threads 4
+```
+
+Example Mainnet node through a Tor SOCKS5 proxy:
+
+```bash
+orvex-node run \
+  --network mainnet \
+  --socks5 127.0.0.1:9150 \
+  --connect beis362acmil3gnly77rjrb2duvcyblb6kgc2a5sd2piyirujlda2xyd.onion:9333 \
+  --data ./mainnet-data
 ```
 
 Example node connecting to a DNS hostname instead of a raw IP address:

@@ -182,12 +182,9 @@ mod tests {
         words[0] = "notaword";
         assert!(secret_from_mnemonic(&words.join(" ")).is_err());
 
-        // Checksum mismatch (swap two words).
-        let mut words: Vec<&str> = mnemonic.split(' ').collect();
-        words.swap(0, 1);
-        let swapped = words.join(" ");
-        if swapped != mnemonic {
-            assert!(secret_from_mnemonic(&swapped).is_err());
-        }
+        // Checksum mismatch: the valid zero-entropy vector ends in "about"
+        // (checksum 0011); replacing it with "abandon" (checksum 0000) must fail.
+        let bad_checksum = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon";
+        assert!(secret_from_mnemonic(bad_checksum).is_err());
     }
 }

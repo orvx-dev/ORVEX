@@ -6,11 +6,11 @@ edition.workspace = true
 license.workspace = true
 [dependencies]
 num-bigint = "0.5.1"
-orvex-block = { version = "0.2.0", path = "../orvex-block" }
-orvex-consensus = { version = "0.2.0", path = "../orvex-consensus" }
-orvex-crypto = { version = "0.2.0", path = "../orvex-crypto" }
-orvex-genesis = { version = "0.2.0", path = "../orvex-genesis" }
-orvex-primitives = { version = "0.2.0", path = "../orvex-primitives" }
-orvex-transaction = { version = "0.2.0", path = "../orvex-transaction" }
+orvex-block = { version = "0.3.0", path = "../orvex-block" }
+orvex-consensus = { version = "0.3.0", path = "../orvex-consensus" }
+orvex-crypto = { version = "0.3.0", path = "../orvex-crypto" }
+orvex-genesis = { version = "0.3.0", path = "../orvex-genesis" }
+orvex-primitives = { version = "0.3.0", path = "../orvex-primitives" }
+orvex-transaction = { version = "0.3.0", path = "../orvex-transaction" }
 sha2 = "0.11.2"
 

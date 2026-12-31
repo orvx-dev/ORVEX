@@ -1,6 +1,6 @@
 # ORVEX Whitepaper
 
-**Version 0.2.0 — 2026**
+**Version 0.3.0 — 2026**
 
 ORVEX (ORVX) is a self-custodial, peer-to-peer electronic cash network built
 from scratch in Rust. It combines a transparent proof-of-work consensus
@@ -137,12 +137,21 @@ while using independent genesis blocks, proof-of-work limits, and ports.
   addresses are temporarily banned.
 - Outbound connection failures use exponential backoff with a bounded retry
   delay.
-- Mainnet bootstraps through the DNS seed `orvex-seed1.duckdns.org:9333`.
-  Hostnames are resolved with the operating system resolver; raw `IP:port`
-  addresses are also accepted.
+- Mainnet bootstraps through the Tor hidden-service seed
+  `beis362acmil3gnly77rjrb2duvcyblb6kgc2a5sd2piyirujlda2xyd.onion:9333` and the
+  DNS seed `orvex-seed1.duckdns.org:9333`. Non-onion hostnames are resolved
+  with the operating system resolver; raw `IP:port` addresses are also accepted.
+- Native SOCKS5 support (RFC 1928 NO AUTH + DOMAINNAME 0x03 CONNECT) dials
+  `.onion` peers remotely through Tor without local DNS leaks. `--socks5
+  <host:port>` selects an explicit proxy; otherwise a local Tor proxy at
+  `127.0.0.1:9050` or `127.0.0.1:9150` is auto-detected for `.onion` peers, and
+  `.onion` peers are skipped with a clear hint if no proxy is running. The
+  desktop wallet exposes the same option as a one-click Tor SOCKS5 toggle
+  (Tor Browser 9150, Tor daemon 9050, or custom). No consensus rules change.
 - Successfully connected outbound peers are persisted to `<data_dir>/peers.txt`
-  and reloaded on later runs. `--no-seeds` disables both default seed peers and
-  saved peer loading for isolated or private networks.
+  (including `.onion` endpoints) and reloaded on later runs. `--no-seeds`
+  disables both default seed peers and saved peer loading for isolated or
+  private networks.
 
 ## 6. Wallet and Key Management
 
@@ -180,17 +189,15 @@ wallet is unlocked.
 
 ## 7. Roadmap
 
-ORVEX v0.2.0 delivers the core consensus, node, P2P networking, mining, and
-desktop wallet foundation. Planned future work focuses on privacy, connectivity,
-and observability without altering existing consensus rules:
+ORVEX v0.3.0 delivers the core consensus, node, P2P networking, mining, and
+desktop wallet foundation together with native Tor SOCKS5 proxy and `.onion`
+hidden-service peer support. Planned future work focuses on privacy,
+connectivity, and observability without altering existing consensus rules:
 
-1. **SOCKS5 / Tor routing** — allow outbound peer connections through a
-   configurable SOCKS5 proxy, including Tor hidden-service endpoints, to improve
-   network privacy and censorship resistance.
-2. **Stealth Addresses** — add reusable one-time payment addresses so senders
+1. **Stealth Addresses** — add reusable one-time payment addresses so senders
    can pay a static recipient identifier without exposing a public link between
    payments on-chain.
-3. **Public Block Explorer** — provide an open-source web explorer for browsing
+2. **Public Block Explorer** — provide an open-source web explorer for browsing
    blocks, transactions, addresses, and network statistics directly from an
    ORVEX node.
 

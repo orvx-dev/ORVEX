@@ -11,8 +11,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use orvex_crypto::public_key_from_secret;
 use orvex_genesis::ChainParams;
 use orvex_node::p2p_loop::{
-    P2pConfig, default_seed_peers, resolve_peer_addresses, run_p2p_node,
+    P2pConfig, default_seed_peers, resolve_peer_targets, run_p2p_node,
 };
+use orvex_node::PeerAddress;
+use orvex_node::socks5::parse_socks5_proxy_address;
 use orvex_node::runtime::NodeRuntime;
 use orvex_primitives::{Amount, COIN, NetworkId, subsidy_at_height};
 
@@ -29,7 +31,7 @@ Usage:
   orvex-node mine --pubkey <hex> [--blocks <n>] [--threads <n>] [--network mainnet|testnet|regtest] [--data <path>]
   orvex-node balance --pubkey <hex> [--network mainnet|testnet|regtest] [--data <path>]
   orvex-node send (--privkey <64-hex> | --privkey-file <path>) --to <66-hex> --amount <satoshis> [--fee <satoshis>] [--network mainnet|testnet|regtest] [--data <path>]
-  orvex-node run [--listen <addr>] [--connect <addr>]... [--mine-to <66-hex>] [--threads <n>] [--no-seeds] [--network mainnet|testnet|regtest] [--data <path>]
+  orvex-node run [--listen <addr>] [--connect <addr>]... [--socks5 <host:port>] [--mine-to <66-hex>] [--threads <n>] [--no-seeds] [--network mainnet|testnet|regtest] [--data <path>]
 
 Defaults:
   --network regtest
@@ -38,8 +40,10 @@ Defaults:
   --fee 0
   --threads 1 (0 = auto-detect all available CPU cores)
   --listen 0.0.0.0:<network default port>
-  --connect accepts host:port (DNS names and raw IP addresses)
-  --no-seeds disables default DNS seed peers and loading <data>/peers.txt
+  --connect accepts host:port (DNS names, raw IP addresses, and .onion hosts)
+  --socks5 routes outbound peers through a SOCKS5 proxy (for example Tor at 127.0.0.1:9050)
+  --no-seeds disables default seed peers and loading <data>/peers.txt
+  .onion peers without --socks5 use a local Tor SOCKS5 proxy at 127.0.0.1:9050 or 127.0.0.1:9150 when running
   ORVEX_PRIVKEY may be set to a 64-hex private key for send instead of --privkey/--privkey-file.";
 
 struct CliOptions {
@@ -53,6 +57,7 @@ struct CliOptions {
     fee: Amount,
     listen: Option<SocketAddr>,
     connect: Vec<String>,
+    socks5: Option<SocketAddr>,
     mine_to: Option<Vec<u8>>,
     threads: usize,
     no_seeds: bool,
@@ -144,6 +149,7 @@ fn parse_options(args: &[String]) -> Result<CliOptions, String> {
         fee: DEFAULT_FEE,
         listen: None,
         connect: Vec::new(),
+        socks5: None,
         mine_to: None,
         threads: 1,
         no_seeds: false,
@@ -250,6 +256,10 @@ fn parse_options(args: &[String]) -> Result<CliOptions, String> {
                     return Err("invalid --connect address: empty value".to_string());
                 }
                 options.connect.push(value.trim().to_owned());
+            }
+            "--socks5" => {
+                let value = take_value(args, &mut index, "--socks5")?;
+                options.socks5 = Some(parse_socks5_proxy_address(value)?);
             }
             "--mine-to" => {
                 let value = take_value(args, &mut index, "--mine-to")?;
@@ -440,10 +450,10 @@ fn command_run(options: &CliOptions) -> Result<(), String> {
         .listen
         .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], default_port)));
 
-    let mut connect = Vec::new();
+    let mut connect: Vec<PeerAddress> = Vec::new();
 
     for peer in &options.connect {
-        let addresses = resolve_peer_addresses(peer)
+        let addresses = resolve_peer_targets(peer)
             .map_err(|error| format!("invalid --connect address {peer}: {error}"))?;
         for address in addresses {
             if !connect.contains(&address) {
@@ -454,7 +464,7 @@ fn command_run(options: &CliOptions) -> Result<(), String> {
 
     if !options.no_seeds {
         for seed in default_seed_peers(options.network) {
-            match resolve_peer_addresses(seed) {
+            match resolve_peer_targets(seed) {
                 Ok(addresses) => {
                     for address in addresses {
                         if !connect.contains(&address) {
@@ -472,6 +482,7 @@ fn command_run(options: &CliOptions) -> Result<(), String> {
     let config = P2pConfig {
         listen,
         connect,
+        socks5_proxy: options.socks5,
         mine_to: options.mine_to.clone(),
         network: options.network,
         data_directory: options.data.clone(),
@@ -749,10 +760,13 @@ mod tests {
     }
 
     #[test]
-    fn default_seed_peers_include_mainnet_dns_seed() {
+    fn default_seed_peers_include_mainnet_onion_and_dns_seeds() {
         assert_eq!(
             default_seed_peers(NetworkId::Mainnet),
-            &["orvex-seed1.duckdns.org:9333"]
+            &[
+                "beis362acmil3gnly77rjrb2duvcyblb6kgc2a5sd2piyirujlda2xyd.onion:9333",
+                "orvex-seed1.duckdns.org:9333"
+            ]
         );
         assert!(default_seed_peers(NetworkId::Testnet).is_empty());
         assert!(default_seed_peers(NetworkId::Regtest).is_empty());
@@ -763,5 +777,16 @@ mod tests {
         let options = parse(&["--connect", "orvex-seed1.duckdns.org:9333"]).unwrap();
         assert_eq!(options.connect, vec!["orvex-seed1.duckdns.org:9333"]);
         assert!(parse(&["--connect"]).is_err());
+    }
+
+    #[test]
+    fn socks5_flag_parses_proxy_address() {
+        let options = parse(&["--socks5", "127.0.0.1:9050"]).unwrap();
+        assert_eq!(
+            options.socks5,
+            Some("127.0.0.1:9050".parse::<SocketAddr>().unwrap())
+        );
+        assert!(parse(&["--socks5"]).is_err());
+        assert!(parse(&["--socks5", "not-an-address:abc"]).is_err());
     }
 }

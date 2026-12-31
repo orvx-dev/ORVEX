@@ -1,6 +1,6 @@
 [package]
 name = "orvex-wallet"
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 
 license.workspace = true
@@ -8,10 +8,10 @@ license.workspace = true
 [dependencies]
 eframe = "0.38"
 egui = "0.38"
-orvex-node = { version = "0.2.0", path = "../orvex-node" }
-orvex-primitives = { version = "0.2.0", path = "../orvex-primitives" }
-orvex-crypto = { version = "0.2.0", path = "../orvex-crypto" }
-orvex-genesis = { version = "0.2.0", path = "../orvex-genesis" }
+orvex-node = { version = "0.3.0", path = "../orvex-node" }
+orvex-primitives = { version = "0.3.0", path = "../orvex-primitives" }
+orvex-crypto = { version = "0.3.0", path = "../orvex-crypto" }
+orvex-genesis = { version = "0.3.0", path = "../orvex-genesis" }
 arboard = "3.7"
 qrcode = "0.13"
 rand = "0.9"
