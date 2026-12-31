@@ -132,8 +132,8 @@ Verify the binaries:
 
 The wallet connects outbound to the built-in seed peers for the selected
 network (Mainnet uses the `.onion` seed
-`beis362acmil3gnly77rjrb2duvcyblb6kgc2a5sd2piyirujlda2xyd.onion:9333` and the
-DNS seed `orvex-seed1.duckdns.org:9333`) plus any custom peer you enter.
+`beis362acmil3gnly77rjrb2duvcyblb6kgc2a5sd2piyirujlda2xyd.onion:9333`) plus
+any custom peer you enter.
 `.onion` peers are dialed through SOCKS5 using DOMAINNAME CONNECT, so their
 hostnames are resolved remotely by Tor without local DNS lookups. Successfully
 connected peers are remembered in `<data_dir>/peers.txt`. The wallet never
@@ -164,11 +164,12 @@ Defaults:
 - `--socks5 <host:port>` routes outbound peer connections through a SOCKS5 proxy
   (RFC 1928 NO AUTH + DOMAINNAME CONNECT), such as Tor at `127.0.0.1:9050` or
   Tor Browser at `127.0.0.1:9150`.
-- Mainnet enables seed discovery by default (`beis362acmil3gnly77rjrb2duvcyblb6kgc2a5sd2piyirujlda2xyd.onion:9333`
-  and `orvex-seed1.duckdns.org:9333`). If `--socks5` is not set, `.onion` peers
-  auto-detect a local Tor SOCKS5 proxy at `127.0.0.1:9050` or `127.0.0.1:9150`
-  and are skipped with a clear hint when no proxy is running.
-  `--no-seeds` disables default seed peers and saved peer loading.
+- Mainnet enables seed discovery by default
+  (`beis362acmil3gnly77rjrb2duvcyblb6kgc2a5sd2piyirujlda2xyd.onion:9333`). If
+  `--socks5` is not set, `.onion` peers auto-detect a local Tor SOCKS5 proxy at
+  `127.0.0.1:9050` or `127.0.0.1:9150` and are skipped with a clear hint when
+  no proxy is running. `--no-seeds` disables default seed peers and saved peer
+  loading.
 
 Amounts accepted by `--amount` and `--fee` are integer satoshis. Public keys
 are 33-byte compressed keys encoded as 66 hexadecimal characters; private keys
@@ -287,29 +288,31 @@ available cores).
 
 ### DNS, Tor `.onion` seed discovery, and saved peers
 
-On Mainnet the node bootstraps from both the Tor hidden-service seed
-`beis362acmil3gnly77rjrb2duvcyblb6kgc2a5sd2piyirujlda2xyd.onion:9333` and the
-DNS seed `orvex-seed1.duckdns.org:9333`. Non-onion seed and `--connect` peer
-strings are resolved with the operating system resolver
-(`std::net::ToSocketAddrs`), so DNS hostnames and raw `IP:port` addresses work.
-`.onion` hostnames are never resolved locally; they are sent through a SOCKS5
-proxy using RFC 1928 NO AUTH and DOMAINNAME (0x03) CONNECT so Tor resolves them
-remotely without DNS leaks. A failed DNS seed lookup prints a warning and does
-not prevent the node from starting.
+On Mainnet the node bootstraps from the Tor hidden-service seed
+`beis362acmil3gnly77rjrb2duvcyblb6kgc2a5sd2piyirujlda2xyd.onion:9333`.
+Non-onion `--connect` peer strings are resolved with the operating system
+resolver (`std::net::ToSocketAddrs`), so DNS hostnames and raw `IP:port`
+addresses work. `.onion` hostnames are never resolved locally; they are sent
+through a SOCKS5 proxy using RFC 1928 NO AUTH and DOMAINNAME (0x03) CONNECT so
+Tor resolves them remotely without DNS leaks. A failed DNS seed lookup prints a
+warning and does not prevent the node from starting.
 
 Use `--socks5 <host:port>` to route outbound peer connections through Tor (or
 any RFC 1928 SOCKS5 proxy). Without `--socks5`, `.onion` peers automatically use
 a local Tor SOCKS5 proxy at `127.0.0.1:9050` (Tor daemon) or `127.0.0.1:9150`
 (Tor Browser) when one is running. If no local Tor proxy is available, `.onion`
 peers are skipped gracefully with a clear log hint while direct/DNS peers keep
-working.
+working. When a SOCKS5 proxy is active, private and loopback IPv4 peers
+(`10.x`, `172.16-31.x`, `192.168.x`, `127.x`) are skipped so Tor is not asked to
+dial stale LAN peers. `.onion` peers use extended timeouts (30s handshake and
+120s idle/ping) to tolerate normal Tor circuit latency.
 
 Successfully connected outbound peers are persisted to
 `<data_dir>/peers.txt` (including `.onion` endpoints) and loaded automatically
 on later runs. Pass `--no-seeds` to disable both default seed peers and saved
 peer loading when running isolated or private networks.
 
-Example Mainnet node using the default seed peers (Tor `.onion` + DNS):
+Example Mainnet node using the default Tor `.onion` seed:
 
 ```bash
 orvex-node run --network mainnet --data ./mainnet-data --mine-to <66-hex> --threads 4

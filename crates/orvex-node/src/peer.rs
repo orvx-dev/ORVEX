@@ -18,6 +18,8 @@ const READ_CHUNK_SIZE: usize = 16 * 1024;
 const MAX_READ_PER_POLL: usize = 256 * 1024;
 const WRITE_COMPACT_THRESHOLD: usize = 64 * 1024;
 const DEFAULT_RECEIVE_TIMEOUT: Duration = Duration::from_secs(5);
+pub const ONION_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const ONION_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug)]
 pub enum PeerTransportError {

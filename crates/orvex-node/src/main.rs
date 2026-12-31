@@ -760,13 +760,10 @@ mod tests {
     }
 
     #[test]
-    fn default_seed_peers_include_mainnet_onion_and_dns_seeds() {
+    fn default_seed_peers_include_mainnet_onion_seed() {
         assert_eq!(
             default_seed_peers(NetworkId::Mainnet),
-            &[
-                "beis362acmil3gnly77rjrb2duvcyblb6kgc2a5sd2piyirujlda2xyd.onion:9333",
-                "orvex-seed1.duckdns.org:9333"
-            ]
+            &["beis362acmil3gnly77rjrb2duvcyblb6kgc2a5sd2piyirujlda2xyd.onion:9333"]
         );
         assert!(default_seed_peers(NetworkId::Testnet).is_empty());
         assert!(default_seed_peers(NetworkId::Regtest).is_empty());

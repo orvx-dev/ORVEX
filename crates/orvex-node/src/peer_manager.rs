@@ -3,7 +3,9 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 use crate::network::{NetworkMessage, PeerVersion};
-use crate::peer::{PeerAddress, PeerConnection, PeerTransportError};
+use crate::peer::{
+    ONION_HANDSHAKE_TIMEOUT, ONION_IDLE_TIMEOUT, PeerAddress, PeerConnection, PeerTransportError,
+};
 
 pub const MAX_PENDING_HANDSHAKES: usize = 64;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -239,13 +241,22 @@ impl PeerManager {
             return Err(PeerManagerError::PendingLimitReached);
         }
 
-        let peer = match address {
+        let is_onion = address.as_ref().is_some_and(PeerAddress::is_onion);
+        let mut peer = match address {
             Some(address) => {
                 PeerConnection::from_stream_with_address(stream, local_version, address)?
             }
             None => PeerConnection::from_stream(stream, local_version)?,
         };
-        let deadline = now.checked_add(self.handshake_timeout).unwrap_or(now);
+        if is_onion {
+            peer.set_read_timeout(ONION_IDLE_TIMEOUT)?;
+        }
+        let handshake_timeout = if is_onion {
+            ONION_HANDSHAKE_TIMEOUT
+        } else {
+            self.handshake_timeout
+        };
+        let deadline = now.checked_add(handshake_timeout).unwrap_or(now);
 
         self.pending.push(PendingHandshake {
             peer,
@@ -526,6 +537,29 @@ mod tests {
         assert!(expired.newly_established.is_empty());
         assert_eq!(manager.pending_count(), 0);
         assert_eq!(manager.peer_count(), 0);
+    }
+
+    #[test]
+    fn onion_handshake_uses_tor_timeout_instead_of_direct_timeout() {
+        let mut manager = PeerManager::with_handshake_timeout(2, Duration::from_millis(25));
+        let (server, _client) = stream_pair();
+        let onion = PeerAddress::Onion {
+            host: "example.onion".to_owned(),
+            port: 9333,
+        };
+        let started = Instant::now();
+
+        manager
+            .add_outbound_stream(server, version(), started, onion.clone())
+            .unwrap();
+
+        let early = manager.poll_pending(started + Duration::from_secs(5));
+        assert!(early.failed_outbound.is_empty());
+        assert_eq!(manager.pending_count(), 1);
+
+        let expired = manager.poll_pending(started + ONION_HANDSHAKE_TIMEOUT + Duration::from_secs(1));
+        assert_eq!(expired.failed_outbound, vec![onion]);
+        assert_eq!(manager.pending_count(), 0);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use orvex_primitives::{COIN, Height, NetworkId};
 
 use crate::mining::{MiningError, mine_block_with_threads, resolve_thread_count};
 use crate::network::{MessageCommand, NetworkMessage, ORVEX_PROTOCOL_VERSION, PeerVersion};
-use crate::peer::PeerAddress;
+use crate::peer::{ONION_HANDSHAKE_TIMEOUT, PeerAddress};
 use crate::peer_manager::{PeerManager, PeerManagerError, PeerServer};
 use crate::recovery::RecoveryError;
 use crate::socks5::{
@@ -86,15 +86,13 @@ struct OutboundTarget {
 
 /// Built-in default seed peers for each network.
 ///
-/// Mainnet uses a Tor hidden-service seed and a DNS-resolvable seed host; raw
-/// `IP:port` strings are also accepted by [`resolve_peer_addresses`]. `.onion`
-/// peers are never resolved locally and are dialed through a Tor SOCKS5 proxy.
+/// Mainnet uses a Tor hidden-service seed; raw `IP:port` and DNS hostnames are
+/// also accepted by [`resolve_peer_targets`] / [`resolve_peer_addresses`].
+/// `.onion` peers are never resolved locally and are dialed through a Tor
+/// SOCKS5 proxy.
 pub fn default_seed_peers(network: NetworkId) -> &'static [&'static str] {
     match network {
-        NetworkId::Mainnet => &[
-            "beis362acmil3gnly77rjrb2duvcyblb6kgc2a5sd2piyirujlda2xyd.onion:9333",
-            "orvex-seed1.duckdns.org:9333",
-        ],
+        NetworkId::Mainnet => &["beis362acmil3gnly77rjrb2duvcyblb6kgc2a5sd2piyirujlda2xyd.onion:9333"],
         NetworkId::Testnet => &[],
         NetworkId::Regtest => &[],
     }
@@ -219,6 +217,18 @@ fn route_outbound_target(
         PeerAddress::Onion { .. } => explicit_proxy.or(auto_proxy).map(Some),
         PeerAddress::Socket(_) => Some(explicit_proxy),
     }
+}
+
+/// Returns true for private or loopback IPv4 peers that should not be dialed
+/// through SOCKS5 (for example stale LAN peers saved in `peers.txt`).
+fn is_private_or_loopback_ipv4(address: &PeerAddress) -> bool {
+    let PeerAddress::Socket(socket) = address else {
+        return false;
+    };
+    let IpAddr::V4(ip) = socket.ip() else {
+        return false;
+    };
+    ip.is_private() || ip.is_loopback()
 }
 
 #[derive(Debug, Clone)]
@@ -421,14 +431,23 @@ impl P2pNode {
 
         for address in candidate_targets {
             match route_outbound_target(&address, explicit_proxy, auto_proxy) {
-                Some(proxy) => outbound_targets.push(OutboundTarget {
-                    address,
-                    proxy,
-                    next_attempt_at: now,
-                    backoff: INITIAL_OUTBOUND_RETRY_BACKOFF,
-                    attempts: 0,
-                    state: OutboundState::Idle,
-                }),
+                Some(proxy) => {
+                    if proxy.is_some() && is_private_or_loopback_ipv4(&address) {
+                        eprintln!(
+                            "warning: skipping private/loopback peer {address} while a SOCKS5 proxy is active"
+                        );
+                        continue;
+                    }
+
+                    outbound_targets.push(OutboundTarget {
+                        address,
+                        proxy,
+                        next_attempt_at: now,
+                        backoff: INITIAL_OUTBOUND_RETRY_BACKOFF,
+                        attempts: 0,
+                        state: OutboundState::Idle,
+                    });
+                }
                 None => {
                     eprintln!(
                         "warning: skipping .onion peer {address}: no local Tor SOCKS5 proxy is running at {} or {}; start Tor or pass --socks5 <host:port>",
@@ -1178,7 +1197,7 @@ fn dial_outbound_peer(
 ) -> OutboundConnectResult {
     match (address, proxy) {
         (PeerAddress::Onion { host, port }, Some(proxy)) => {
-            connect_via_socks5(proxy, host, *port, HANDSHAKE_TIMEOUT)
+            connect_via_socks5(proxy, host, *port, ONION_HANDSHAKE_TIMEOUT)
                 .map(|stream| (address.clone(), stream))
                 .map_err(|error| (address.clone(), error.to_string()))
         }
@@ -1559,6 +1578,39 @@ mod tests {
         assert_eq!(route_outbound_target(&onion, None, None), None);
         assert_eq!(route_outbound_target(&socket, Some(proxy), None), Some(Some(proxy)));
         assert_eq!(route_outbound_target(&socket, None, Some(proxy)), Some(None));
+    }
+
+    #[test]
+    fn private_ipv4_peers_are_skipped_when_socks5_is_active() {
+        for address in [
+            "10.0.0.1:9333",
+            "172.16.0.1:9333",
+            "172.31.255.255:9333",
+            "192.168.1.10:9333",
+            "127.0.0.1:9333",
+        ] {
+            let peer = PeerAddress::Socket(address.parse().unwrap());
+            assert!(is_private_or_loopback_ipv4(&peer), "{address}");
+        }
+        for address in ["172.32.0.1:9333", "8.8.8.8:9333", "[::1]:9333"] {
+            let peer = PeerAddress::Socket(address.parse().unwrap());
+            assert!(!is_private_or_loopback_ipv4(&peer), "{address}");
+        }
+        assert!(!is_private_or_loopback_ipv4(&PeerAddress::Onion {
+            host: "example.onion".to_owned(),
+            port: 9333,
+        }));
+
+        let directory = test_directory("socks5-private-filter");
+        let config = P2pConfig::new(NetworkId::Regtest, &directory)
+            .with_listen("127.0.0.1:0".parse().unwrap())
+            .with_load_saved_peers(false)
+            .with_connect(vec!["127.0.0.1:9333".parse().unwrap()])
+            .with_socks5_proxy(Some("127.0.0.1:9050".parse().unwrap()));
+        let node = P2pNode::bind(&config, u64::from(GENESIS_TIMESTAMP)).unwrap();
+        assert!(node.outbound_targets.is_empty());
+        drop(node);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

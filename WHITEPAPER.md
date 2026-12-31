@@ -138,16 +138,20 @@ while using independent genesis blocks, proof-of-work limits, and ports.
 - Outbound connection failures use exponential backoff with a bounded retry
   delay.
 - Mainnet bootstraps through the Tor hidden-service seed
-  `beis362acmil3gnly77rjrb2duvcyblb6kgc2a5sd2piyirujlda2xyd.onion:9333` and the
-  DNS seed `orvex-seed1.duckdns.org:9333`. Non-onion hostnames are resolved
-  with the operating system resolver; raw `IP:port` addresses are also accepted.
+  `beis362acmil3gnly77rjrb2duvcyblb6kgc2a5sd2piyirujlda2xyd.onion:9333`.
+  Non-onion hostnames are resolved with the operating system resolver; raw
+  `IP:port` addresses are also accepted.
 - Native SOCKS5 support (RFC 1928 NO AUTH + DOMAINNAME 0x03 CONNECT) dials
   `.onion` peers remotely through Tor without local DNS leaks. `--socks5
   <host:port>` selects an explicit proxy; otherwise a local Tor proxy at
   `127.0.0.1:9050` or `127.0.0.1:9150` is auto-detected for `.onion` peers, and
-  `.onion` peers are skipped with a clear hint if no proxy is running. The
-  desktop wallet exposes the same option as a one-click Tor SOCKS5 toggle
-  (Tor Browser 9150, Tor daemon 9050, or custom). No consensus rules change.
+  `.onion` peers are skipped with a clear hint if no proxy is running. When a
+  SOCKS5 proxy is active, private and loopback IPv4 peers (`10.x`,
+  `172.16-31.x`, `192.168.x`, `127.x`) are skipped so Tor is not asked to dial
+  stale LAN peers. `.onion` peers use a 30s handshake timeout and a 120s
+  idle/ping timeout to tolerate normal Tor circuit latency. The desktop wallet
+  exposes the same option as a one-click Tor SOCKS5 toggle (Tor Browser 9150,
+  Tor daemon 9050, or custom). No consensus rules change.
 - Successfully connected outbound peers are persisted to `<data_dir>/peers.txt`
   (including `.onion` endpoints) and reloaded on later runs. `--no-seeds`
   disables both default seed peers and saved peer loading for isolated or
