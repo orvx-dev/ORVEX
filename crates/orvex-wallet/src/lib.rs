@@ -937,9 +937,10 @@ impl OrvexWalletApp {
                                 P2pEvent::Connected(address) => {
                                     format!("connected to {}", peer_label(&peer_labels, address))
                                 }
-                                P2pEvent::Disconnected(address) => {
-                                    format!("disconnected from {}", peer_label(&peer_labels, address))
-                                }
+                                P2pEvent::Disconnected { address, reason } => format!(
+                                    "disconnected from {}: {reason}",
+                                    peer_label(&peer_labels, address)
+                                ),
                                 P2pEvent::ConnectionError { address, error } => format!(
                                     "connection error {}: {error}",
                                     peer_label(&peer_labels, address)

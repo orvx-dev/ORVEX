@@ -62,7 +62,7 @@ type MiningOutcome = Result<Block, String>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum P2pEvent {
     Connected(PeerAddress),
-    Disconnected(PeerAddress),
+    Disconnected { address: PeerAddress, reason: String },
     ConnectionError { address: PeerAddress, error: String },
     HandshakeError { address: PeerAddress, error: String },
 }
@@ -230,6 +230,22 @@ fn is_private_or_loopback_ipv4(address: &PeerAddress) -> bool {
         return false;
     };
     ip.is_private() || ip.is_loopback()
+}
+
+fn peer_target_key(address: &PeerAddress) -> String {
+    match address {
+        PeerAddress::Socket(socket) => format!("socket:{socket}"),
+        PeerAddress::Onion { host, port } => format!(
+            "onion:{}:{port}",
+            host.trim_end_matches('.').to_ascii_lowercase()
+        ),
+    }
+}
+
+fn push_failed_peer(failed: &mut Vec<(usize, String)>, peer_index: usize, reason: String) {
+    if !failed.iter().any(|(index, _)| *index == peer_index) {
+        failed.push((peer_index, reason));
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -402,11 +418,15 @@ impl P2pNode {
         let (mining_sender, mining_receiver) = mpsc::channel();
         let now = Instant::now();
         let mut candidate_targets: Vec<PeerAddress> = Vec::new();
+        let mut candidate_keys = BTreeSet::new();
+        let mut add_candidate = |address: PeerAddress| {
+            if candidate_keys.insert(peer_target_key(&address)) {
+                candidate_targets.push(address);
+            }
+        };
 
         for address in &config.connect {
-            if !candidate_targets.contains(address) {
-                candidate_targets.push(address.clone());
-            }
+            add_candidate(address.clone());
         }
 
         let saved_peers_path = config.data_directory.join(PEERS_FILENAME);
@@ -415,10 +435,7 @@ impl P2pNode {
         if config.load_saved_peers {
             for address in load_saved_peer_targets(&saved_peers_path) {
                 saved_peers.insert(address.clone());
-
-                if !candidate_targets.contains(&address) {
-                    candidate_targets.push(address);
-                }
+                add_candidate(address);
             }
         }
 
@@ -744,6 +761,7 @@ impl P2pNode {
 
         let now = Instant::now();
         let connected_addresses = self.manager.peer_addresses().unwrap_or_default();
+        let pending_outbound_addresses = self.manager.pending_outbound_addresses();
 
         for target in &mut self.outbound_targets {
             if connected_addresses.contains(&target.address) {
@@ -776,6 +794,7 @@ impl P2pNode {
         let mut available_in_flight = MAX_IN_FLIGHT_OUTBOUND_CONNECTS
             .saturating_sub(self.in_flight_outbound);
         let mut addresses_to_connect = Vec::new();
+        let mut batch_targets = BTreeSet::new();
 
         for target in &mut self.outbound_targets {
             if let Some(ip) = target.address.ip()
@@ -786,6 +805,13 @@ impl P2pNode {
             }
 
             if target.state != OutboundState::Idle || target.next_attempt_at > now {
+                continue;
+            }
+
+            if connected_addresses.contains(&target.address)
+                || pending_outbound_addresses.contains(&target.address)
+                || !batch_targets.insert(peer_target_key(&target.address))
+            {
                 continue;
             }
 
@@ -898,8 +924,12 @@ impl P2pNode {
                 continue;
             };
 
-            if self.manager.send_to(peer_index, &message).is_err() {
-                failed.push(peer_index);
+            if let Err(error) = self.manager.send_to(peer_index, &message) {
+                push_failed_peer(
+                    &mut failed,
+                    peer_index,
+                    format!("failed to queue Ping keepalive: {error}"),
+                );
             } else {
                 self.peer_last_ping_sent_at[peer_index] = now;
             }
@@ -949,7 +979,7 @@ impl P2pNode {
 
     fn process_peer_messages(&mut self, current_time: u64) {
         let peer_count = self.manager.peer_count();
-        let mut failed = Vec::new();
+        let mut failed: Vec<(usize, String)> = Vec::new();
 
         for peer_index in 0..peer_count {
             for _ in 0..MESSAGES_PER_PEER_PER_POLL {
@@ -957,13 +987,18 @@ impl P2pNode {
                     Ok(Some(message)) => message,
                     Ok(None) => break,
                     Err(PeerManagerError::InvalidPeerIndex) => break,
-                    Err(_) => {
-                        failed.push(peer_index);
+                    Err(error) => {
+                        push_failed_peer(
+                            &mut failed,
+                            peer_index,
+                            format!("receive error: {error}"),
+                        );
                         break;
                     }
                 };
+                let command = message.command;
 
-                let is_block_message = message.command == MessageCommand::Block;
+                let is_block_message = command == MessageCommand::Block;
                 let previous_height = self.runtime.height();
                 let previous_tip = self.runtime.headers().hash_at(previous_height);
                 let outcome = match self
@@ -971,10 +1006,18 @@ impl P2pNode {
                     .handle_sync_message_with_relay(message, current_time)
                 {
                     Ok(outcome) => outcome,
-                    Err(_) => {
+                    Err(error) => {
                         let now = Instant::now();
+                        let reason = format!(
+                            "invalid {} message: {error:?}",
+                            command.as_str()
+                        );
                         let Ok(address) = self.manager.peer_address(peer_index) else {
-                            failed.push(peer_index);
+                            push_failed_peer(
+                                &mut failed,
+                                peer_index,
+                                format!("{reason}; peer address unavailable"),
+                            );
                             break;
                         };
                         let should_disconnect = match address.ip() {
@@ -983,7 +1026,7 @@ impl P2pNode {
                         };
 
                         if should_disconnect {
-                            failed.push(peer_index);
+                            push_failed_peer(&mut failed, peer_index, reason);
                             break;
                         }
 
@@ -1008,8 +1051,15 @@ impl P2pNode {
                 let mut send_failed = false;
 
                 for reply in &outcome.replies {
-                    if self.manager.send_to(peer_index, reply).is_err() {
-                        failed.push(peer_index);
+                    if let Err(error) = self.manager.send_to(peer_index, reply) {
+                        push_failed_peer(
+                            &mut failed,
+                            peer_index,
+                            format!(
+                                "failed to queue {} reply: {error}",
+                                reply.command.as_str()
+                            ),
+                        );
                         send_failed = true;
                         break;
                     }
@@ -1027,8 +1077,15 @@ impl P2pNode {
                             continue;
                         }
 
-                        if self.manager.send_to(other_index, relay).is_err() {
-                            failed.push(other_index);
+                        if let Err(error) = self.manager.send_to(other_index, relay) {
+                            push_failed_peer(
+                                &mut failed,
+                                other_index,
+                                format!(
+                                    "failed to relay {} message: {error}",
+                                    relay.command.as_str()
+                                ),
+                            );
                         }
                     }
                 }
@@ -1039,11 +1096,20 @@ impl P2pNode {
     }
 
     fn flush_peer_writes(&mut self) {
-        let mut failed = self.manager.flush_all();
+        let mut failed = Vec::new();
+
+        for (peer_index, error) in self.manager.flush_all() {
+            push_failed_peer(
+                &mut failed,
+                peer_index,
+                format!("write flush error: {error}"),
+            );
+        }
+
         self.remove_failed_peers(&mut failed);
     }
 
-    fn remove_failed_peers(&mut self, failed: &mut Vec<usize>) {
+    fn remove_failed_peers(&mut self, failed: &mut Vec<(usize, String)>) {
         let now = Instant::now();
         let addresses = self.manager.peer_addresses().unwrap_or_default();
 
@@ -1051,27 +1117,39 @@ impl P2pNode {
             if let Some(ip) = address.ip()
                 && self.is_banned(ip, now)
             {
-                failed.push(peer_index);
+                push_failed_peer(
+                    failed,
+                    peer_index,
+                    format!("peer IP {ip} is banned"),
+                );
             }
         }
 
-        failed.sort_unstable();
-        failed.dedup();
+        failed.sort_by_key(|(peer_index, _)| *peer_index);
+        let mut deduped = Vec::with_capacity(failed.len());
+        for (peer_index, reason) in failed.drain(..) {
+            if deduped
+                .last()
+                .is_none_or(|(last_index, _)| *last_index != peer_index)
+            {
+                deduped.push((peer_index, reason));
+            }
+        }
 
-        let removed: Vec<PeerAddress> = failed
-            .iter()
-            .filter_map(|peer_index| addresses.get(*peer_index).cloned())
-            .collect();
-
-        for peer_index in failed.drain(..).rev() {
+        let mut removed = Vec::new();
+        for (peer_index, reason) in deduped.into_iter().rev() {
+            let Some(address) = addresses.get(peer_index).cloned() else {
+                continue;
+            };
             let _ = self.manager.remove_peer(peer_index);
             if peer_index < self.peer_last_ping_sent_at.len() {
                 self.peer_last_ping_sent_at.swap_remove(peer_index);
             }
+            removed.push((address, reason));
         }
 
-        for address in removed {
-            self.push_event(P2pEvent::Disconnected(address));
+        for (address, reason) in removed.into_iter().rev() {
+            self.push_event(P2pEvent::Disconnected { address, reason });
         }
     }
 
@@ -1140,8 +1218,15 @@ impl P2pNode {
         let mut failed = Vec::new();
 
         for peer_index in 0..self.manager.peer_count() {
-            if self.manager.send_to(peer_index, message).is_err() {
-                failed.push(peer_index);
+            if let Err(error) = self.manager.send_to(peer_index, message) {
+                push_failed_peer(
+                    &mut failed,
+                    peer_index,
+                    format!(
+                        "failed to broadcast {} message: {error}",
+                        message.command.as_str()
+                    ),
+                );
             }
         }
 
@@ -1838,6 +1923,88 @@ mod tests {
         assert!(contents.contains(&connected.to_string()));
 
         drop(node);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn duplicate_seed_targets_are_deduped_across_connect_and_saved_peers() {
+        let directory = test_directory("duplicate-seed-targets");
+        fs::create_dir_all(&directory).unwrap();
+        let seed = default_seed_peers(NetworkId::Mainnet)[0];
+        fs::write(directory.join(PEERS_FILENAME), format!("{seed}\n{seed}\n")).unwrap();
+        let onion = resolve_peer_targets(seed).unwrap().remove(0);
+
+        let config = P2pConfig::new(NetworkId::Regtest, &directory)
+            .with_listen("127.0.0.1:0".parse().unwrap())
+            .with_peer_targets(vec![onion.clone(), onion.clone()])
+            .with_socks5_proxy(Some("127.0.0.1:9050".parse().unwrap()));
+        let node = P2pNode::bind(&config, u64::from(GENESIS_TIMESTAMP)).unwrap();
+
+        assert_eq!(node.outbound_targets.len(), 1);
+        assert_eq!(node.outbound_targets[0].address, onion);
+
+        drop(node);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn disconnected_event_includes_exact_reason() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer_address = listener.local_addr().unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let remote_version = PeerVersion {
+                protocol_version: ORVEX_PROTOCOL_VERSION,
+                services: 1,
+                timestamp: u64::from(GENESIS_TIMESTAMP) as i64,
+                nonce: 2,
+                start_height: 0,
+                user_agent: "/ORVEX:test/".to_owned(),
+            };
+            let peer =
+                PeerConnection::accept(stream, remote_version, Duration::from_secs(5)).unwrap();
+            ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            drop(peer);
+            let _ = ready_tx;
+        });
+
+        let directory = test_directory("disconnect-reason");
+        let config = P2pConfig::new(NetworkId::Regtest, &directory)
+            .with_listen("127.0.0.1:0".parse().unwrap())
+            .with_load_saved_peers(false)
+            .with_connect(vec![peer_address]);
+        let mut node = P2pNode::bind(&config, u64::from(GENESIS_TIMESTAMP)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+
+        while Instant::now() < deadline && node.peer_count() == 0 {
+            node.poll_once(u64::from(GENESIS_TIMESTAMP)).unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(node.peer_count(), 1, "outbound peer did not connect");
+        let _ = ready_tx.send(());
+
+        let mut disconnect = None;
+        while Instant::now() < deadline && disconnect.is_none() {
+            node.poll_once(u64::from(GENESIS_TIMESTAMP)).unwrap();
+            for event in node.drain_events() {
+                if let P2pEvent::Disconnected { address, reason } = event {
+                    disconnect = Some((address, reason));
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let (address, reason) = disconnect.expect("disconnect event was not emitted");
+        assert_eq!(address, PeerAddress::Socket(peer_address));
+        assert!(
+            reason.contains("receive error: Transport(Io(") && reason.contains("closed"),
+            "unexpected disconnect reason: {reason}"
+        );
+
+        drop(node);
+        server.join().unwrap();
         fs::remove_dir_all(directory).unwrap();
     }
 

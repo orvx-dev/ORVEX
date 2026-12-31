@@ -378,18 +378,29 @@ impl PeerManager {
         peer.set_read_timeout(timeout).map_err(Into::into)
     }
 
-    /// Flushes all queued writes and returns the indices of peers whose sockets
-    /// failed. A WouldBlock is not an error and keeps the data buffered.
-    pub fn flush_all(&mut self) -> Vec<usize> {
+    /// Flushes all queued writes and returns the indices and exact errors of
+    /// peers whose sockets failed. A WouldBlock is not an error and keeps the
+    /// data buffered.
+    pub fn flush_all(&mut self) -> Vec<(usize, PeerManagerError)> {
         let mut failed = Vec::new();
 
         for (index, peer) in self.peers.iter_mut().enumerate() {
-            if peer.flush_writes().is_err() {
-                failed.push(index);
+            if let Err(error) = peer.flush_writes() {
+                failed.push((index, error.into()));
             }
         }
 
         failed
+    }
+
+    pub fn pending_outbound_addresses(&self) -> Vec<PeerAddress> {
+        self.pending
+            .iter()
+            .filter_map(|pending| match &pending.origin {
+                PendingOrigin::Outbound(address) => Some(address.clone()),
+                PendingOrigin::Inbound => None,
+            })
+            .collect()
     }
 
     pub fn peer_addresses(&self) -> Result<Vec<PeerAddress>, PeerManagerError> {
