@@ -85,7 +85,7 @@ struct OutboundTarget {
 /// accepted by [`resolve_peer_addresses`].
 pub fn default_seed_peers(network: NetworkId) -> &'static [&'static str] {
     match network {
-        NetworkId::Mainnet => &["substrate-sect.tun.ply.gg:25565"],
+        NetworkId::Mainnet => &["orvex-seed1.duckdns.org:9333"],
         NetworkId::Testnet => &[],
         NetworkId::Regtest => &[],
     }

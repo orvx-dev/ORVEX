@@ -752,7 +752,7 @@ mod tests {
     fn default_seed_peers_include_mainnet_dns_seed() {
         assert_eq!(
             default_seed_peers(NetworkId::Mainnet),
-            &["substrate-sect.tun.ply.gg:25565"]
+            &["orvex-seed1.duckdns.org:9333"]
         );
         assert!(default_seed_peers(NetworkId::Testnet).is_empty());
         assert!(default_seed_peers(NetworkId::Regtest).is_empty());
@@ -760,8 +760,8 @@ mod tests {
 
     #[test]
     fn connect_flag_accepts_host_and_port_strings() {
-        let options = parse(&["--connect", "substrate-sect.tun.ply.gg:25565"]).unwrap();
-        assert_eq!(options.connect, vec!["substrate-sect.tun.ply.gg:25565"]);
+        let options = parse(&["--connect", "orvex-seed1.duckdns.org:9333"]).unwrap();
+        assert_eq!(options.connect, vec!["orvex-seed1.duckdns.org:9333"]);
         assert!(parse(&["--connect"]).is_err());
     }
 }
