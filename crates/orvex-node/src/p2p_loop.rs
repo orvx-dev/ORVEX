@@ -563,11 +563,29 @@ impl P2pNode {
         while !shutdown.load(Ordering::Relaxed) {
             let now = unix_time();
             self.poll_once(now)?;
+            self.print_events();
             thread::sleep(LOOP_IDLE_SLEEP);
         }
 
         self.manager.disconnect_all();
         Ok(())
+    }
+
+    fn print_events(&mut self) {
+        for event in self.drain_events() {
+            match event {
+                P2pEvent::Connected(address) => println!("connected to {address}"),
+                P2pEvent::Disconnected { address, reason } => {
+                    println!("disconnected from {address}: {reason}");
+                }
+                P2pEvent::ConnectionError { address, error } => {
+                    println!("connection error {address}: {error}");
+                }
+                P2pEvent::HandshakeError { address, error } => {
+                    println!("handshake error {address}: {error}");
+                }
+            }
+        }
     }
 
     fn prune_peer_reputation(&mut self, now: Instant) {

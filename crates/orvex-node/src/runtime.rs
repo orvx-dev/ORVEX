@@ -849,6 +849,28 @@ impl NodeRuntime {
                     return Ok(SyncOutcome::default());
                 }
 
+                block.validate().map_err(|_| SyncError::Block)?;
+
+                let parent_hash = block.header.previous_block_hash;
+                if !self.blocks.contains_key(&parent_hash)
+                    || self.headers.height_of(&parent_hash).is_none()
+                {
+                    // The block is an orphan because its parent has not arrived
+                    // yet, which can happen when blocks are mined in quick
+                    // succession over high-latency links such as Tor. Treat it
+                    // as an out-of-order delivery rather than misbehavior and
+                    // ask the peer for headers from our current active tip so
+                    // the missing ancestors can be fetched cleanly.
+                    self.pending_advertised.remove(&block_hash);
+                    self.requested_blocks.remove(&block_hash);
+                    let replies = vec![self.sync_getheaders_message()?];
+
+                    return Ok(SyncOutcome {
+                        replies,
+                        relay: Vec::new(),
+                    });
+                }
+
                 self.process_block(block.clone(), current_time)
                     .map_err(|_| SyncError::Runtime)?;
 
@@ -1921,6 +1943,57 @@ mod tests {
             .unwrap();
         let payload = decode_headers_message(&outcome.replies[0]).unwrap();
         assert_eq!(payload.headers.len(), 5);
+
+        drop(runtime);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn orphan_block_requests_headers_instead_of_failing() {
+        let directory = test_directory("orphan-block");
+        let base_time = GENESIS_TIMESTAMP;
+        let current_time = u64::from(base_time + 10);
+        let mut runtime =
+            NodeRuntime::start_network(&directory, NetworkId::Regtest, current_time).unwrap();
+        let params = ChainParams::for_network(NetworkId::Regtest);
+        let miner = [2u8; 33];
+        let genesis_hash = runtime.headers().hash_at(0).unwrap();
+
+        let block_one = mine_competing_block(
+            1,
+            base_time + 1,
+            genesis_hash,
+            &miner,
+            params.pow_limit_bits,
+        );
+        let block_two = mine_competing_block(
+            2,
+            base_time + 2,
+            block_one.hash(),
+            &miner,
+            params.pow_limit_bits,
+        );
+
+        let outcome = runtime
+            .handle_sync_message_with_relay(
+                block_message(&block_two).unwrap(),
+                current_time,
+            )
+            .unwrap();
+
+        assert_eq!(outcome.replies.len(), 1);
+        assert_eq!(outcome.replies[0].command, MessageCommand::GetHeaders);
+        assert!(outcome.relay.is_empty());
+        assert_eq!(runtime.height(), 0);
+        assert_eq!(runtime.headers().height(), 0);
+        assert!(!runtime.blocks.contains_key(&block_two.hash()));
+        assert!(runtime.requested_blocks.is_empty());
+        assert!(runtime.pending_advertised.is_empty());
+
+        runtime
+            .handle_sync_message_with_relay(block_message(&block_one).unwrap(), current_time)
+            .unwrap();
+        assert_eq!(runtime.height(), 1);
 
         drop(runtime);
         fs::remove_dir_all(directory).unwrap();
