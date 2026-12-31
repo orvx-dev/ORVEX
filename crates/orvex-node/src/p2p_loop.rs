@@ -27,6 +27,7 @@ use crate::sync::{
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const PING_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_PEERS: usize = 64;
 const DEFAULT_MINE_INTERVAL: Duration = Duration::from_secs(1);
 const MESSAGES_PER_PEER_PER_POLL: usize = 512;
@@ -355,6 +356,7 @@ pub struct P2pNode {
     next_mine_at: Instant,
     local_nonce: u64,
     peer_reputation: HashMap<IpAddr, PeerReputation>,
+    peer_last_ping_sent_at: Vec<Instant>,
     saved_peers_path: PathBuf,
     saved_peers: BTreeSet<PeerAddress>,
     persist_peers: bool,
@@ -471,6 +473,7 @@ impl P2pNode {
             next_mine_at: Instant::now(),
             local_nonce: generate_nonce(),
             peer_reputation: HashMap::new(),
+            peer_last_ping_sent_at: Vec::new(),
             saved_peers_path,
             saved_peers,
             persist_peers: config.load_saved_peers,
@@ -527,6 +530,7 @@ impl P2pNode {
         self.accept_incoming_peers();
         self.poll_handshakes();
         self.process_peer_messages(current_time);
+        self.send_periodic_pings();
         self.flush_peer_writes();
 
         if let Err(error) = self.maybe_mine(current_time) {
@@ -868,6 +872,42 @@ impl P2pNode {
         }
     }
 
+    fn send_periodic_pings(&mut self) {
+        let now = Instant::now();
+        let peer_count = self.manager.peer_count();
+
+        if self.peer_last_ping_sent_at.len() < peer_count {
+            self.peer_last_ping_sent_at.resize(peer_count, now);
+        } else if self.peer_last_ping_sent_at.len() > peer_count {
+            self.peer_last_ping_sent_at.truncate(peer_count);
+        }
+
+        let mut failed = Vec::new();
+
+        for peer_index in 0..peer_count {
+            let Some(last_ping) = self.peer_last_ping_sent_at.get(peer_index) else {
+                continue;
+            };
+
+            if now.saturating_duration_since(*last_ping) < PING_INTERVAL {
+                continue;
+            }
+
+            let payload = self.local_nonce.to_be_bytes().to_vec();
+            let Ok(message) = NetworkMessage::new(MessageCommand::Ping, payload) else {
+                continue;
+            };
+
+            if self.manager.send_to(peer_index, &message).is_err() {
+                failed.push(peer_index);
+            } else {
+                self.peer_last_ping_sent_at[peer_index] = now;
+            }
+        }
+
+        self.remove_failed_peers(&mut failed);
+    }
+
     fn persist_connected_peer(&mut self, address: PeerAddress) {
         if !self.persist_peers || !self.saved_peers.insert(address.clone()) {
             return;
@@ -1022,6 +1062,9 @@ impl P2pNode {
 
         for peer_index in failed.drain(..).rev() {
             let _ = self.manager.remove_peer(peer_index);
+            if peer_index < self.peer_last_ping_sent_at.len() {
+                self.peer_last_ping_sent_at.swap_remove(peer_index);
+            }
         }
 
         for address in removed {
@@ -1288,6 +1331,7 @@ fn generate_nonce() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::peer::PeerConnection;
     use orvex_crypto::public_key_from_secret;
     use orvex_genesis::GENESIS_TIMESTAMP;
     use std::fs;
@@ -1578,6 +1622,91 @@ mod tests {
         assert_eq!(route_outbound_target(&onion, None, None), None);
         assert_eq!(route_outbound_target(&socket, Some(proxy), None), Some(Some(proxy)));
         assert_eq!(route_outbound_target(&socket, None, Some(proxy)), Some(None));
+    }
+
+    #[test]
+    fn idle_connected_peer_receives_ping_keepalive_and_stays_connected() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer_address = listener.local_addr().unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (ping_tx, ping_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let remote_version = PeerVersion {
+                protocol_version: ORVEX_PROTOCOL_VERSION,
+                services: 1,
+                timestamp: u64::from(GENESIS_TIMESTAMP) as i64,
+                nonce: 2,
+                start_height: 0,
+                user_agent: "/ORVEX:test/".to_owned(),
+            };
+            let mut peer =
+                PeerConnection::accept(stream, remote_version, Duration::from_secs(5)).unwrap();
+            peer.set_read_timeout(Duration::from_millis(50)).unwrap();
+            let _ = ready_tx.send(());
+
+            loop {
+                if done_rx.try_recv().is_ok() {
+                    break;
+                }
+
+                match peer.receive_message() {
+                    Ok(message) if message.command == MessageCommand::Ping => {
+                        let pong = NetworkMessage::new(MessageCommand::Pong, message.payload)
+                            .expect("pong message");
+                        peer.send_message(&pong).expect("send pong");
+                        let _ = ping_tx.send(());
+                    }
+                    Ok(_) => {}
+                    Err(_) => {}
+                }
+            }
+        });
+
+        let directory = test_directory("idle-ping-keepalive");
+        let config = P2pConfig::new(NetworkId::Regtest, &directory)
+            .with_listen("127.0.0.1:0".parse().unwrap())
+            .with_load_saved_peers(false)
+            .with_connect(vec![peer_address]);
+        let mut node = P2pNode::bind(&config, u64::from(GENESIS_TIMESTAMP)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+
+        while Instant::now() < deadline && node.peer_count() == 0 {
+            node.poll_once(u64::from(GENESIS_TIMESTAMP)).unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(node.peer_count(), 1, "outbound peer did not connect");
+        assert_eq!(node.peer_last_ping_sent_at.len(), 1);
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Pretend the 30s ping interval elapsed without waiting in the test.
+        node.peer_last_ping_sent_at[0] = Instant::now() - PING_INTERVAL - Duration::from_millis(1);
+        node.poll_once(u64::from(GENESIS_TIMESTAMP)).unwrap();
+
+        ping_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("idle peer did not receive a Ping keepalive");
+        assert!(
+            node.peer_last_ping_sent_at[0] > Instant::now() - Duration::from_secs(2),
+            "last_ping_sent_at was not updated after sending Ping"
+        );
+
+        // Let the Pong travel back and verify the peer remains connected.
+        for _ in 0..10 {
+            node.poll_once(u64::from(GENESIS_TIMESTAMP)).unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(node.peer_count(), 1, "idle peer disconnected after keepalive ping");
+        assert_eq!(node.pending_handshake_count(), 0);
+
+        let _ = done_tx.send(());
+        drop(node);
+        server.join().unwrap();
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
