@@ -304,8 +304,9 @@ a local Tor SOCKS5 proxy at `127.0.0.1:9050` (Tor daemon) or `127.0.0.1:9150`
 peers are skipped gracefully with a clear log hint while direct/DNS peers keep
 working. When a SOCKS5 proxy is active, private and loopback IPv4 peers
 (`10.x`, `172.16-31.x`, `192.168.x`, `127.x`) are skipped so Tor is not asked to
-dial stale LAN peers. `.onion` peers use extended timeouts (30s handshake and
-120s idle/ping) to tolerate normal Tor circuit latency.
+dial stale LAN peers. `.onion` peers use a 30s handshake timeout, and all
+inbound/outbound peers use a 300s idle timeout with 20s Ping keepalives
+(flushed immediately) to tolerate normal Tor circuit latency.
 
 Successfully connected outbound peers are persisted to
 `<data_dir>/peers.txt` (including `.onion` endpoints) and loaded automatically

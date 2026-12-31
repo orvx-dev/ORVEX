@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::network::{NetworkMessage, PeerVersion};
 use crate::peer::{
-    ONION_HANDSHAKE_TIMEOUT, ONION_IDLE_TIMEOUT, PeerAddress, PeerConnection, PeerTransportError,
+    ONION_HANDSHAKE_TIMEOUT, PEER_IDLE_TIMEOUT, PeerAddress, PeerConnection, PeerTransportError,
 };
 
 pub const MAX_PENDING_HANDSHAKES: usize = 64;
@@ -248,9 +248,10 @@ impl PeerManager {
             }
             None => PeerConnection::from_stream(stream, local_version)?,
         };
-        if is_onion {
-            peer.set_read_timeout(ONION_IDLE_TIMEOUT)?;
-        }
+        // Apply the long idle timeout to every peer, inbound or outbound. An
+        // inbound connection relayed through a Tor hidden service is seen as a
+        // local socket and is indistinguishable from a direct connection here.
+        peer.set_read_timeout(PEER_IDLE_TIMEOUT)?;
         let handshake_timeout = if is_onion {
             ONION_HANDSHAKE_TIMEOUT
         } else {
@@ -537,6 +538,31 @@ mod tests {
         assert!(expired.newly_established.is_empty());
         assert_eq!(manager.pending_count(), 0);
         assert_eq!(manager.peer_count(), 0);
+    }
+
+    #[test]
+    fn inbound_and_outbound_peers_use_extended_idle_timeout() {
+        assert_eq!(PEER_IDLE_TIMEOUT, Duration::from_secs(300));
+
+        let mut manager = PeerManager::new(4);
+        let (inbound, _inbound_client) = stream_pair();
+        manager
+            .add_inbound_stream(inbound, version(), Instant::now())
+            .unwrap();
+
+        let (outbound, _outbound_client) = stream_pair();
+        let onion = PeerAddress::Onion {
+            host: "example.onion".to_owned(),
+            port: 9333,
+        };
+        manager
+            .add_outbound_stream(outbound, version(), Instant::now(), onion)
+            .unwrap();
+
+        assert_eq!(manager.pending.len(), 2);
+        for pending in &manager.pending {
+            assert_eq!(pending.peer.read_timeout(), PEER_IDLE_TIMEOUT);
+        }
     }
 
     #[test]

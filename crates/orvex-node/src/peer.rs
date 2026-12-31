@@ -17,9 +17,8 @@ pub const MAX_WRITE_BUFFER_SIZE: usize = 16 * 1024 * 1024;
 const READ_CHUNK_SIZE: usize = 16 * 1024;
 const MAX_READ_PER_POLL: usize = 256 * 1024;
 const WRITE_COMPACT_THRESHOLD: usize = 64 * 1024;
-const DEFAULT_RECEIVE_TIMEOUT: Duration = Duration::from_secs(5);
+pub const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub const ONION_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
-pub const ONION_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug)]
 pub enum PeerTransportError {
@@ -163,7 +162,7 @@ impl PeerConnection {
             read_buffer: VecDeque::new(),
             write_buffer: Vec::new(),
             write_offset: 0,
-            receive_timeout: DEFAULT_RECEIVE_TIMEOUT,
+            receive_timeout: PEER_IDLE_TIMEOUT,
         };
 
         peer.queue_message(&version_message)?;
@@ -392,6 +391,10 @@ impl PeerConnection {
     ) -> Result<(), PeerTransportError> {
         self.receive_timeout = timeout;
         Ok(())
+    }
+
+    pub fn read_timeout(&self) -> Duration {
+        self.receive_timeout
     }
 
     pub fn peer_address(&self) -> Result<PeerAddress, PeerTransportError> {

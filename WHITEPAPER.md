@@ -148,8 +148,9 @@ while using independent genesis blocks, proof-of-work limits, and ports.
   `.onion` peers are skipped with a clear hint if no proxy is running. When a
   SOCKS5 proxy is active, private and loopback IPv4 peers (`10.x`,
   `172.16-31.x`, `192.168.x`, `127.x`) are skipped so Tor is not asked to dial
-  stale LAN peers. `.onion` peers use a 30s handshake timeout and a 120s
-  idle/ping timeout to tolerate normal Tor circuit latency. The desktop wallet
+  stale LAN peers. `.onion` peers use a 30s handshake timeout, while all
+  inbound/outbound peers use a 300s idle timeout with 20s Ping keepalives
+  flushed immediately to tolerate normal Tor circuit latency. The desktop wallet
   exposes the same option as a one-click Tor SOCKS5 toggle (Tor Browser 9150,
   Tor daemon 9050, or custom). No consensus rules change.
 - Successfully connected outbound peers are persisted to `<data_dir>/peers.txt`

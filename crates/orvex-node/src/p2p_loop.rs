@@ -27,7 +27,7 @@ use crate::sync::{
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const PING_INTERVAL: Duration = Duration::from_secs(30);
+const PING_INTERVAL: Duration = Duration::from_secs(20);
 const MAX_PEERS: usize = 64;
 const DEFAULT_MINE_INTERVAL: Duration = Duration::from_secs(1);
 const MESSAGES_PER_PEER_PER_POLL: usize = 512;
@@ -906,6 +906,9 @@ impl P2pNode {
         }
 
         self.remove_failed_peers(&mut failed);
+        // Flush immediately so keepalive Pings do not sit in the write buffer
+        // until the next poll iteration.
+        self.flush_peer_writes();
     }
 
     fn persist_connected_peer(&mut self, address: PeerAddress) {
@@ -1682,9 +1685,11 @@ mod tests {
         assert_eq!(node.peer_last_ping_sent_at.len(), 1);
         ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-        // Pretend the 30s ping interval elapsed without waiting in the test.
+        // Pretend the 20s ping interval elapsed without waiting in the test.
         node.peer_last_ping_sent_at[0] = Instant::now() - PING_INTERVAL - Duration::from_millis(1);
-        node.poll_once(u64::from(GENESIS_TIMESTAMP)).unwrap();
+        // Invoke only the keepalive helper so the test proves it flushes the
+        // Ping frame immediately instead of relying on a later poll flush.
+        node.send_periodic_pings();
 
         ping_rx
             .recv_timeout(Duration::from_secs(2))
